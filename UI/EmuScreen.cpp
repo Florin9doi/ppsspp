@@ -77,6 +77,9 @@ using namespace std::placeholders;
 #include "Core/SaveState.h"
 #include "Core/Screenshot.h"
 #include "Core/HLE/__sceAudio.h"
+#include "Core/HLE/HLE.h"
+#include "Core/HLE/sceKernelMemory.h"
+#include "Core/HLE/sceUsb.h"
 #include "Core/HW/Display.h"
 
 #include "UI/BackgroundAudio.h"

@@ -22,10 +22,25 @@
 #include "Core/HLE/ErrorCodes.h"
 #include "Core/HLE/FunctionWrappers.h"
 #include "Core/HLE/KernelWaitHelpers.h"
+#include "Core/HLE/sceKernelMemory.h"
+#include "Core/HLE/sceKernelModule.h"
 #include "Core/HLE/sceKernelThread.h"
+#include "Core/HLE/pspcm_manager.h"
 #include "Core/HLE/sceUsb.h"
+#include "Core/MemMapHelpers.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/Reporting.h"
+#include <Thread/ThreadUtil.h>
+#include <TimeUtil.h>
+
+#include <atomic>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include <File/FileDescriptor.h>
 
 // TODO: Map by driver name
 static bool usbStarted = false;
@@ -36,6 +51,51 @@ static bool usbActivated = false;
 
 static int usbWaitTimer = -1;
 static std::vector<SceUID> waitingThreads;
+static Usbd::Config sceUsbConfig; // TODO: move in namespace
+
+// The link to the host (the PS3 side of usbpspcm.prx), see pspcm_manager.h. Its socket thread only
+// receives and queues. Everything that touches PSP memory or calls into the driver runs on the CPU
+// thread, from UsbLinkPoll.
+static void UsbLinkOnConnect();
+static void UsbLinkOnDisconnect();
+static void UsbLinkOnPacket(PspCmPacketType type, int endpoint, std::vector<u8> &data);
+
+static std::unique_ptr<PspCmManager> usbLink;
+static PspCmManager &UsbLink() {
+	if (!usbLink) {
+		usbLink = std::make_unique<PspCmManager>(
+			[]() { UsbLinkOnConnect(); },
+			[]() { UsbLinkOnDisconnect(); },
+			[](PspCmPacketType type, int endpoint, std::vector<u8> &data) { UsbLinkOnPacket(type, endpoint, data); });
+	}
+	return *usbLink;
+}
+static bool UsbLinkRunning() {
+	return usbLink && usbLink->IsRunning();
+}
+
+// The last control packet from the host, header included. A reply to it reuses the header.
+static char gRecvBuffer[512];
+static int gRecvLen = 0;
+
+static const int USB_LINK_POLL_US = 1000;
+static const int USB_LINK_MAX_ENDPOINTS = 16;
+static int usbLinkEvent = -1;
+// CPU thread only from here on.
+static bool usbLinkConnected = false;
+static u32 usbControlReqAddr = 0;
+// Bulk data from the host that no sceUsbbdReqRecv has asked for yet, and the requests waiting for data.
+static std::deque<std::vector<u8>> usbRxQueue[USB_LINK_MAX_ENDPOINTS];
+static std::deque<u32> usbPendingRecv[USB_LINK_MAX_ENDPOINTS];
+// How much the oldest of those requests has received.
+static u32 usbRecvDone[USB_LINK_MAX_ENDPOINTS];
+// Device to host data waits until the host asks for it on that endpoint, like on a real bus. The host
+// asks once per endpoint and waits for the answer, usbHostWaiting collapses the repeated asks.
+static bool usbHostWaiting[USB_LINK_MAX_ENDPOINTS];
+// The sceUsbbdReqSend requests of the driver waiting to be sent to the host, one queue per IN endpoint
+// (1: bulk IN 0x81, 3: interrupt IN 0x83). One goes out when the host asks for data on its endpoint,
+// in the order they were queued.
+static std::deque<u32> usbInQueue[USB_LINK_MAX_ENDPOINTS];
 
 enum UsbStatus {
 	USB_STATUS_STOPPED      = 0x001,
@@ -124,6 +184,372 @@ static void UsbUpdateState() {
 		hleReSchedule("usb state change");
 }
 
+// Everything below runs on the CPU thread.
+
+static void UsbLinkCallDriver(u32 func, u32 arg0, u32 arg1, u32 arg2) {
+	if (func == 0) {
+		return;
+	}
+	u32 args[] = { arg0, arg1, arg2 };
+	// Calls made one after the other run in that order: a later one waits until the earlier returns.
+	__KernelDirectMipsCall(func, nullptr, args, ARRAY_SIZE(args), false);
+}
+
+static void UsbLinkResetEndpoints() {
+	for (int i = 0; i < USB_LINK_MAX_ENDPOINTS; ++i) {
+		usbRxQueue[i].clear();
+		usbPendingRecv[i].clear();
+		usbRecvDone[i] = 0;
+		usbInQueue[i].clear();
+		usbHostWaiting[i] = false;
+	}
+}
+
+// Moves the bulk data from the host into the waiting sceUsbbdReqRecv requests, oldest first. As on the bus,
+// a request takes packets until it is full or a packet is shorter than wMaxPacketSize.
+// inHle: called from an HLE function, where the completion is queued instead of called directly.
+static void UsbLinkServeRecv(int endpoint, bool inHle) {
+	static const u32 maxPacket = 0x40;
+	auto &queue = usbRxQueue[endpoint];
+	auto &pending = usbPendingRecv[endpoint];
+	u32 &done = usbRecvDone[endpoint];
+
+	while (!pending.empty() && !queue.empty()) {
+		const u32 reqAddr = pending.front();
+		auto req = PSPPointer<UsbdDeviceRequest>::Create(reqAddr);
+		if (!req.IsValid()) {
+			pending.pop_front();
+			done = 0;
+			continue;
+		}
+
+		std::vector<u8> &front = queue.front();
+		const u32 packetSize = (u32)front.size();
+		const u32 reqSize = req->size;
+		const u32 size = std::min(reqSize - std::min(reqSize, done), packetSize);
+		const bool validData = size == 0 || Memory::IsValidRange(req->data + done, size);
+		if (validData) {
+			if (size > 0) {
+				Memory::Memcpy(req->data + done, front.data(), size, "UsbbdReqRecv");
+			}
+			done += size;
+		}
+		// What doesn't fit is for the next request.
+		if (size < packetSize) {
+			front.erase(front.begin(), front.begin() + size);
+		} else {
+			queue.pop_front();
+		}
+		if (validData && packetSize == maxPacket && done < reqSize) {
+			continue;
+		}
+
+		req->transmitted = done;
+		req->returnCode = validData ? 0 : SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+		req.NotifyWrite("sceUsbbdReqRecv");
+		pending.pop_front();
+		done = 0;
+		if (req->onComplete_func != 0) {
+			if (inHle) {
+				u32 args[] = { reqAddr, 0, 0 };
+				hleEnqueueCall(req->onComplete_func, ARRAY_SIZE(args), args);
+			} else {
+				UsbLinkCallDriver(req->onComplete_func, reqAddr, 0, 0);
+			}
+		}
+	}
+}
+
+// Sends the oldest entry of the endpoint's queue if the host asked for it.
+// inHle: called from an HLE function, where the completion is queued instead of called directly.
+static void UsbLinkServeIn(int endpoint, bool inHle) {
+	if (!usbHostWaiting[endpoint] || usbInQueue[endpoint].empty()) {
+		return;
+	}
+	const u32 reqAddr = usbInQueue[endpoint].front();
+	usbInQueue[endpoint].pop_front();
+
+	auto req = PSPPointer<UsbdDeviceRequest>::Create(reqAddr);
+	if (!req.IsValid()) {
+		return;
+	}
+	usbHostWaiting[endpoint] = false;
+
+	const u32 size = req->size;
+	static const u8 noData = 0;
+	const bool validData = size > 0 && Memory::IsValidRange(req->data, size);
+	const u8 *data = validData ? Memory::GetPointerUnchecked(req->data) : &noData;
+	// The USB address the host knows: the endpoint number plus the direction.
+	UsbLink().SendToHost(endpoint | 0x80, data, validData ? size : 0);
+
+	req->transmitted = validData ? size : 0;
+	req->returnCode = (size > 0 && !validData) ? SCE_KERNEL_ERROR_ILLEGAL_ADDR : 0;
+	req.NotifyWrite("sceUsbbdReqSend");
+
+	if (req->onComplete_func != 0) {
+		if (inHle) {
+			u32 args[] = { reqAddr, 0, 0 };
+			hleEnqueueCall(req->onComplete_func, ARRAY_SIZE(args), args);
+		} else {
+			UsbLinkCallDriver(req->onComplete_func, reqAddr, 0, 0);
+		}
+	}
+}
+
+// Reply to a control request: its header, with the length of the data it carries. The host's wLength
+// is only the most it takes. At most 0x40 bytes of data fit a packet of the protocol.
+static void UsbLinkSendControlReply(const u8 *data, u32 size) {
+	const u32 replySize = std::min<u32>(size, 0x40);
+	char reply[12 + 0x40];
+	memcpy(reply, gRecvBuffer, 12);
+	if (replySize > 0) {
+		memcpy(reply + 12, data, replySize);
+	}
+	reply[2] = (char)(12 + replySize);
+	reply[10] = (char)(replySize & 0xff);
+	reply[11] = (char)(replySize >> 8);
+	UsbLink().Send(reply, 12 + replySize);
+}
+
+// Acknowledges a host to device control request, with or without data: the header only.
+static void UsbLinkSendAck() {
+	const char ack[] = { (char)0xf0, 0x0f, 0x04, 0x00 };
+	UsbLink().Send(ack, sizeof(ack));
+}
+
+// The standard requests are answered by the usbd stack, not by the driver. usbpspcm.prx registers no
+// descriptor tables (devp and confp are 0, only the interface string is there): the bus describes the
+// device it was activated for. These are the descriptors of the product id 0x01cb, "PSP Type D" by Sony,
+// with 3 endpoints: bulk IN 1, bulk OUT 2, interrupt IN 3.
+static const u8 usbPspcmDevice[] = {
+	18, 1, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40, 0x4c, 0x05, 0xcb, 0x01, 0x00, 0x01, 1, 2, 0, 1,
+};
+static const u8 usbPspcmConfig[] = {
+	9, 2, 0x27, 0x00, 1, 1, 0, 0xc0, 0x01,                      // configuration
+	9, 4, 0, 0, 3, 0xff, 0x01, 0xff, 3,                         // interface, string 3 is the driver's
+	7, 5, 0x81, 0x02, 0x40, 0x00, 0x00,                         // bulk IN
+	7, 5, 0x02, 0x02, 0x40, 0x00, 0x00,                         // bulk OUT
+	7, 5, 0x83, 0x03, 0x08, 0x00, 0x08,                         // interrupt IN
+};
+
+static bool UsbReadGuest(u32 addr, void *out, u32 size) {
+	if (addr == 0 || !Memory::IsValidRange(addr, size)) {
+		return false;
+	}
+	Memory::Memcpy(out, addr, size, "UsbDescriptor");
+	return true;
+}
+
+// Strings: 0 is the list of languages, the default string of the driver is the one of its interface.
+// The manufacturer and product strings aren't in the driver, the bus gives them.
+static bool UsbBuildStringDescriptor(const PspUsbDriver *drv, u32 index, std::vector<u8> &out) {
+	if (index == 0) {
+		out = { 4, 3, 0x09, 0x04 }; // English (United States)
+		return true;
+	}
+
+	// The string of the interface of the built-in configuration.
+	u8 ifaceString = 0;
+	for (size_t pos = 9; pos + 9 <= sizeof(usbPspcmConfig) && usbPspcmConfig[pos] >= 2; pos += usbPspcmConfig[pos]) {
+		if (usbPspcmConfig[pos + 1] == 4) {
+			ifaceString = usbPspcmConfig[pos + 8];
+			break;
+		}
+	}
+
+	if (index == ifaceString && drv->str != 0) {
+		u8 head[2];
+		if (UsbReadGuest(drv->str, head, sizeof(head)) && head[1] == 3 && head[0] >= 2 && head[0] <= 0x40) {
+			out.resize(head[0]);
+			return UsbReadGuest(drv->str, out.data(), head[0]);
+		}
+		return false;
+	}
+
+	const char *text = nullptr;
+	if (index == 1) {
+		text = "Sony";
+	} else if (index == 2) {
+		text = "PSP Type D";
+	}
+	if (!text) {
+		return false;
+	}
+	out = { 0, 3 };
+	for (const char *c = text; *c; ++c) {
+		out.push_back((u8)*c);
+		out.push_back(0);
+	}
+	out[0] = (u8)out.size();
+	return true;
+}
+
+// A control request of the standard type. Whatever isn't answered gets an empty reply.
+static void UsbLinkHandleStandardRequest(const PspUsbDriver *drv, const std::vector<u8> &packet) {
+	const u8 requestType = packet[4];
+	const u8 request = packet[5];
+	const u16 value = packet[6] | (packet[7] << 8);
+	const u16 length = packet[10] | (packet[11] << 8);
+
+	if (requestType == 0x80 && request == 6) { // GET_DESCRIPTOR
+		const u8 type = value >> 8;
+		const u8 index = value & 0xff;
+		std::vector<u8> desc;
+		bool ok = false;
+		switch (type) {
+		case 1: // device desc
+			desc.assign(usbPspcmDevice, usbPspcmDevice + sizeof(usbPspcmDevice));
+			ok = true;
+			break;
+		case 2: // config desc
+			desc.assign(usbPspcmConfig, usbPspcmConfig + sizeof(usbPspcmConfig));
+			ok = true;
+			break;
+		case 3: // string desc
+			ok = UsbBuildStringDescriptor(drv, index, desc);
+			break;
+		}
+		INFO_LOG(Log::HLE, "pspcm_manager: GET_DESCRIPTOR type=%d index=%d -> %s %d bytes", type, index, ok ? "ok" : "none", ok ? (int)desc.size() : 0);
+		if (ok) {
+			if (desc.size() > 0x40) {
+				WARN_LOG(Log::HLE, "pspcm_manager: descriptor of %d bytes, only 0x40 fit a packet", (int)desc.size());
+			}
+			UsbLinkSendControlReply(desc.data(), std::min<u32>((u32)desc.size(), length));
+		} else {
+			UsbLinkSendControlReply(nullptr, 0);
+		}
+		return;
+	}
+
+	WARN_LOG(Log::HLE, "pspcm_manager: standard request %02x/%02x not handled", requestType, request);
+	if (requestType & 0x80) {
+		UsbLinkSendControlReply(nullptr, 0);
+	} else {
+		UsbLinkSendAck();
+	}
+}
+
+static void UsbLinkOnConnect() {
+	PspUsbDriver *drv = Usbd::getUsbDriver();
+	if (usbLinkConnected) {
+		// The host came back without the old one being seen leaving.
+		INFO_LOG(Log::HLE, "pspcm_manager: detaching the driver before the new connection");
+		UsbLinkResetEndpoints();
+		UsbLinkCallDriver(drv->detach_func, 0, 0, 0);
+	}
+	INFO_LOG(Log::HLE, "pspcm_manager: host connected, attaching the driver");
+	usbLinkConnected = true;
+	UsbLinkResetEndpoints();
+	const u32 speed = 2; // usb_version : speed 1=full, 2=hi
+	UsbLinkCallDriver(drv->attach_func, speed, 0, 0);
+	UsbLinkCallDriver(drv->configure_func, speed, 0, 0);
+	UsbLinkCallDriver(drv->intf_chang_func, 0, 0, 0); // interfaceNumber, alternateSetting, unk
+}
+
+static void UsbLinkOnDisconnect() {
+	PspUsbDriver *drv = Usbd::getUsbDriver();
+	if (usbLinkConnected) {
+		INFO_LOG(Log::HLE, "pspcm_manager: host disconnected, detaching the driver");
+		usbLinkConnected = false;
+		UsbLinkResetEndpoints();
+		UsbLinkCallDriver(drv->detach_func, 0, 0, 0);
+	}
+}
+
+static void UsbLinkOnControl(const std::vector<u8> &packet) {
+	PspUsbDriver *drv = Usbd::getUsbDriver();
+	if (packet.size() < 12 || packet.size() > sizeof(gRecvBuffer)) {
+		return;
+	}
+	if (usbControlReqAddr == 0) {
+		u32 size = sizeof(DeviceRequest);
+		u32 addr = kernelMemory.Alloc(size, false, "sceUsb");
+		if (addr == 0 || addr == (u32)-1) {
+			ERROR_LOG(Log::HLE, "pspcm_manager: no memory for the control request");
+			return;
+		}
+		usbControlReqAddr = addr;
+	}
+
+	const u8 requestType = packet[4];
+	if ((requestType & 0x60) == 0) {
+		// Standard: the reply reuses the header of the request.
+		memcpy(gRecvBuffer, packet.data(), 12);
+		gRecvLen = 12;
+		UsbLinkHandleStandardRequest(drv, packet);
+		return;
+	}
+	// A device to host request may come padded to wLength, that isn't data for sceUsbbdReqRecv.
+	gRecvLen = (requestType & 0x80) ? 12 : (int)packet.size();
+	memcpy(gRecvBuffer, packet.data(), packet.size());
+	Memory::Memcpy(usbControlReqAddr, &packet[4], sizeof(DeviceRequest), "UsbControlReq");
+
+	const u16 length = packet[10] | (packet[11] << 8);
+	UsbLinkCallDriver(drv->recvctl_func, requestType & 0x1f, 0, usbControlReqAddr);
+
+	// Host Out and no data -> sceUsbbdReqRecv isn't called, send an empty reply here
+	if ((requestType & 0x80) == 0 && length == 0) {
+		UsbLinkSendAck();
+	}
+}
+
+static void UsbLinkOnPacket(PspCmPacketType type, int rawEndpoint, std::vector<u8> &data) {
+	const int endpoint = rawEndpoint & 0xf;
+	switch (type) {
+	case PspCmPacketType::CONTROL:
+		UsbLinkOnControl(data);
+		break;
+
+	case PspCmPacketType::IN_REQUEST:
+		if (endpoint == 0 || endpoint >= USB_LINK_MAX_ENDPOINTS) {
+			break;
+		}
+		if (usbHostWaiting[endpoint]) {
+			// Already asked, and not answered yet.
+			DEBUG_LOG(Log::HLE, "pspcm_manager: duplicate IN request on endpoint %d dropped", endpoint);
+			break;
+		}
+		usbHostWaiting[endpoint] = true;
+		UsbLinkServeIn(endpoint, false);
+		break;
+
+	case PspCmPacketType::BULK:
+		usbRxQueue[endpoint].push_back(std::move(data));
+		UsbLinkServeRecv(endpoint, false);
+		break;
+	}
+}
+
+static void UsbLinkPoll(u64 userdata, int cyclesLate) {
+	if (!usbLink) {
+		return;
+	}
+	usbLink->Poll();
+
+	if (usbLink->IsRunning()) {
+		CoreTiming::ScheduleEvent(std::max<s64>(usToCycles(USB_LINK_POLL_US) - cyclesLate, 1), usbLinkEvent, 0);
+	}
+}
+
+static bool UsbLinkStart(bool scheduleEvent = true) {
+	if (!UsbLink().Start()) {
+		return false;
+	}
+	if (scheduleEvent && usbLinkEvent != -1) {
+		CoreTiming::ScheduleEvent(usToCycles(USB_LINK_POLL_US), usbLinkEvent, 0);
+	}
+	return true;
+}
+
+static void UsbLinkStop() {
+	if (usbLink) {
+		usbLink->Stop();
+	}
+	usbLinkConnected = false;
+	UsbLinkResetEndpoints();
+}
+
+
 void __UsbInit() {
 	usbStarted = false;
 	usbConnected = true;
@@ -131,10 +557,17 @@ void __UsbInit() {
 	waitingThreads.clear();
 
 	usbWaitTimer = CoreTiming::RegisterEvent("UsbWaitTimeout", UsbWaitExecTimeout);
+	usbLinkEvent = CoreTiming::RegisterEvent("UsbLinkPoll", UsbLinkPoll);
+	memset(&sceUsbConfig, 0, sizeof(Usbd::Config));
+	usbControlReqAddr = 0;
+	UsbLinkStop();
+}
+void __UsbShutdown() {
+	UsbLinkStop();
 }
 
 void __UsbDoState(PointerWrap &p) {
-	auto s = p.Section("sceUsb", 1, 3);
+	auto s = p.Section("sceUsb", 1, 4);
 	if (!s)
 		return;
 
@@ -154,17 +587,71 @@ void __UsbDoState(PointerWrap &p) {
 		usbWaitTimer = -1;
 	}
 	CoreTiming::RestoreRegisterEvent(usbWaitTimer, "UsbWaitTimeout", UsbWaitExecTimeout);
+	// The link itself (socket, queued packets) isn't part of a savestate, only what the guest was told.
+	bool linkRunning = UsbLinkRunning();
+	bool guestAttached = usbLinkConnected;
+	if (s >= 4) {
+		Do(p, usbLinkEvent);
+		Do(p, linkRunning);
+		Do(p, guestAttached);
+	} else {
+		usbLinkEvent = -1;
+		linkRunning = false;
+		guestAttached = false;
+	}
+	CoreTiming::RestoreRegisterEvent(usbLinkEvent, "UsbLinkPoll", UsbLinkPoll);
+
+	if (p.mode == PointerWrap::MODE_READ) {
+		// The guest is back to the state it was saved in, but the host connection is from now.
+		// Close it: the host connects again, and attach/configure/intf_chang run for the new one.
+		if (UsbLinkRunning() && !linkRunning) {
+			UsbLinkStop();
+			if (usbLinkEvent != -1) {
+				CoreTiming::RemoveEvent(usbLinkEvent);
+			}
+		} else if (UsbLinkRunning()) {
+			UsbLink().DropClient();
+		} else if (linkRunning && !UsbLinkStart(false)) {
+			ERROR_LOG(Log::HLE, "pspcm_manager: can't listen for the host after loading");
+		}
+		UsbLink().ClearInbox();
+		UsbLinkResetEndpoints();
+		// The request buffer may not exist in the loaded memory.
+		usbControlReqAddr = 0;
+		// If the guest was attached, the next connection detaches it before attaching again.
+		usbLinkConnected = guestAttached;
+	}
 }
 
 static int sceUsbStart(const char* driverName, u32 argsSize, u32 argsPtr) {
+	INFO_LOG(Log::HLE, "sceUsbStart(%s, size=%i, args=%08x)", driverName, argsSize, argsPtr);
 	usbStarted = true;
 	UsbUpdateState();
+
+	if (Usbd::getUsbDriver()->name != NULL &&
+			strcmp(driverName, (const char*)Memory::GetPointerOrException(Usbd::getUsbDriver()->name)) == 0) {
+		if (Usbd::getUsbDriver()->start_func != NULL) {
+			u32 args[] = { argsSize, argsPtr };
+			hleEnqueueCall(Usbd::getUsbDriver()->start_func, ARRAY_SIZE(args), args);
+		}
+	}
+
 	return hleLogInfo(Log::HLE, 0);
 }
 
 static int sceUsbStop(const char* driverName, u32 argsSize, u32 argsPtr) {
+	INFO_LOG(Log::HLE, "sceUsbStop(%s, size=%i, args=%08x)", driverName, argsSize, argsPtr);
 	usbStarted = false;
 	UsbUpdateState();
+
+	if (Usbd::getUsbDriver()->name != NULL &&
+		strcmp(driverName, (const char*)Memory::GetPointerOrException(Usbd::getUsbDriver()->name)) == 0) {
+		if (Usbd::getUsbDriver()->stop_func != NULL) {
+			u32 args[] = { argsSize, argsPtr };
+			hleEnqueueCall(Usbd::getUsbDriver()->stop_func, ARRAY_SIZE(args), args);
+		}
+	}
+
 	return hleLogInfo(Log::HLE, 0);
 }
 
@@ -179,14 +666,42 @@ static int sceUsbGetState() {
 }
 
 static int sceUsbActivate(u32 pid) {
+	INFO_LOG(Log::HLE, "sceUsbActivate(0x%04x)", pid);
 	usbActivated = true;
+
+	// usbpspcm.prx: the driver is attached when the host connects, see UsbLinkOnConnect.
+	const bool isPspcm = pid == 0x01cb;
+	if (isPspcm && !UsbLinkRunning() && !UsbLinkStart()) {
+		ERROR_LOG(Log::HLE, "pspcm_manager: can't listen for the host");
+	}
+	if (pid == 0x039e) { // T-DMB tunner
+		int modId = sceKernelLoadModule(currentMIPS, "flash0:/kd/usbdmb.prx", 0, 0);
+		INFO_LOG(Log::sceUtility, "sceKernelLoadModule flash0:/kd/usbdmb.prx : modid=%d", modId);
+		int ret = __KernelStartModule(modId, 0, 0, 0, nullptr, nullptr);
+		INFO_LOG(Log::sceUtility, "sceKernelStartModule flash0:/kd/usbdmb.prx = %d", ret);
+	}
+
 	UsbUpdateState();
+
 	return hleLogDebug(Log::HLE, 0);
 }
 
-static int sceUsbDeactivate(u32 pid) {
+static int sceUsbDeactivate() {
+	INFO_LOG(Log::HLE, "sceUsbDeactivate()");
 	usbActivated = false;
 	UsbUpdateState();
+
+	if (UsbLinkRunning()) {
+		if (usbLinkConnected && Usbd::getUsbDriver()->detach_func != NULL) {
+			u32 args[] = { 0, 0, 0 };
+			hleEnqueueCall(Usbd::getUsbDriver()->detach_func, ARRAY_SIZE(args), args);
+		}
+		UsbLinkStop();
+		if (usbLinkEvent != -1) {
+			CoreTiming::RemoveEvent(usbLinkEvent);
+		}
+	}
+
 	return hleLogDebug(Log::HLE, 0);
 }
 
@@ -235,7 +750,7 @@ const HLEFunction sceUsb[] =
 	{0X4E537366, nullptr,                            "sceUsbGetDrvList",                        '?', ""   },
 	{0X112CC951, nullptr,                            "sceUsbGetDrvState",                       '?', ""   },
 	{0X586DB82C, &WrapI_U<sceUsbActivate>,           "sceUsbActivate",                          'i', "x"  },
-	{0XC572A9C8, &WrapI_U<sceUsbDeactivate>,         "sceUsbDeactivate",                        'i', "x"  },
+	{0XC572A9C8, &WrapI_V<sceUsbDeactivate>,         "sceUsbDeactivate",                        'i', ""  },
 	{0X5BE0E002, &WrapI_IUU<sceUsbWaitState>,        "sceUsbWaitState",                         'x', "xip"},
 	{0X616F2B61, &WrapI_IUU<sceUsbWaitStateCB>,      "sceUsbWaitStateCB",                       'x', "xip"},
 	{0X1C360735, nullptr,                            "sceUsbWaitCancel",                        '?', ""   },
@@ -256,9 +771,144 @@ const HLEFunction sceUsbstorBoot[] =
 	{0XA55C9E16, nullptr,                            "sceUsbstorBootUnregisterNotify",          '?', ""   },
 };
 
+PspUsbDriver* Usbd::getUsbDriver() {
+	return &sceUsbConfig.pspUsbDriver;
+}
+
+static int sceUsbbdReqSend(u32 usbDeviceReqAddr) {
+	// Requests can be chained through nextRequest. They're sent in order, and each one completes.
+	u32 reqAddr = usbDeviceReqAddr;
+	for (int count = 0; reqAddr != 0 && count < 16; ++count) {
+		auto req = PSPPointer<UsbdDeviceRequest>::Create(reqAddr);
+		if (!req.IsValid() || !Memory::IsValidRange(req->endpointPtr, sizeof(UsbEndpoint))) {
+			return hleLogError(Log::HLE, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad request");
+		}
+		req.NotifyRead("sceUsbbdReqSend");
+		
+
+		const UsbEndpoint *ep = (const UsbEndpoint *)Memory::GetPointerUnchecked(req->endpointPtr);
+		const int endpoint = ep->endpointAddres & 0xf;
+		const u32 size = req->size;
+		INFO_LOG(Log::HLE, "sceUsbbdReqSend: ep=0x%02x, sz=0x%x", ep->endpointAddres, size);
+		if (size > 0 && !Memory::IsValidRange(req->data, size)) {
+			return hleLogError(Log::HLE, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad data");
+		}
+
+		static const u8 noData = 0;
+		const u8 *data = size > 0 ? Memory::GetPointerUnchecked(req->data) : &noData;
+		if (endpoint == 0) {
+			// The reply to a control request keeps the header of the request.
+			// It says how much it carries (the host's wLength is only the most it takes).
+			UsbLinkSendControlReply(data, size);
+		} else {
+			// Waits for the host to ask for it. It completes when it's sent.
+			if (endpoint < USB_LINK_MAX_ENDPOINTS) {
+				usbInQueue[endpoint].push_back(reqAddr);
+				const u32 next = req->nextRequest;
+				UsbLinkServeIn(endpoint, true);
+				reqAddr = next;
+				continue;
+			}
+		}
+
+		req->transmitted = size;
+		req->returnCode = 0;
+		req.NotifyWrite("sceUsbbdReqSend");
+
+		if (req->onComplete_func != 0) {
+			u32 args[] = { reqAddr, 0, 0 };
+			hleEnqueueCall(req->onComplete_func, ARRAY_SIZE(args), args);
+		}
+		reqAddr = req->nextRequest;
+	}
+	return 0;
+}
+
+static int sceUsbbdReqRecv(u32 usbDeviceReqAddr) {
+	auto req = PSPPointer<UsbdDeviceRequest>::Create(usbDeviceReqAddr);
+	if (!req.IsValid() || !Memory::IsValidRange(usbDeviceReqAddr, sizeof(UsbEndpoint))) {
+		return hleLogError(Log::HLE, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad request");
+	}
+
+	req.NotifyRead("sceUsbbdReqRecv");
+
+
+	const UsbEndpoint *ep = (const UsbEndpoint *)Memory::GetPointerUnchecked(req->endpointPtr);
+	const int endpoint = ep->endpointAddres & 0xf;
+
+	if (endpoint != 0) {
+		// Data the host sent already, or the request waits for it (see UsbLinkOnConnect).
+		usbPendingRecv[endpoint].push_back(usbDeviceReqAddr);
+		UsbLinkServeRecv(endpoint, true);
+		return 0;
+	}
+
+	u8* dataPtr = Memory::GetPointerWriteRangeOrException(req->data, req->size);
+	if (!dataPtr) {
+		ERROR_LOG(Log::HLE, "sceUsbbdReqRecv dataPtr null");
+		return 0;
+	}
+
+	// The data stage of the control request that was just received.
+	if (gRecvLen > 12) {
+		const u32 size = std::min<u32>(req->size, gRecvLen - 12);
+		memcpy(dataPtr, gRecvBuffer + 12, size);
+		req->transmitted = size;
+		req->returnCode = 0;
+		req.NotifyWrite("sceUsbbdReqRecv");
+
+		// Host out: the data is consumed (a later request mustn't see it again), and acknowledged with
+		// the empty packet, whatever the request carried.
+		gRecvLen = 12;
+		UsbLinkSendAck();
+
+		if (req->onComplete_func != 0) {
+			INFO_LOG(Log::HLE, "sceUsbbdReqRecv: cb done");
+			u32 args[] = { usbDeviceReqAddr , 0, 0 };
+			hleEnqueueCall(req->onComplete_func, ARRAY_SIZE(args), args);
+		}
+	}
+	return 0;
+}
+
+static int sceUsbbdRegister(u32 usbDrvAddr) {
+	INFO_LOG(Log::HLE, "sceUsbbdRegister(drv=%08x)", usbDrvAddr);
+	auto usbDrv = PSPPointer<PspUsbDriver>::Create(usbDrvAddr);
+	if (usbDrv.IsValid()) {
+		sceUsbConfig.pspUsbDriver = *usbDrv;
+		usbDrv.NotifyRead("sceUsbbdRegister");
+	}
+	INFO_LOG(Log::HLE, "sceUsbbdRegister name : %s", Memory::GetPointerOrException(Usbd::getUsbDriver()->name));
+	return 0;
+}
+
+static int sceUsbbdUnregister(u32 usbDrvAddr) {
+	INFO_LOG(Log::HLE, "sceUsbbdUnregister(drv=%08x)", usbDrvAddr);
+	auto usbDrv = PSPPointer<PspUsbDriver>::Create(usbDrvAddr);
+	if (usbDrv.IsValid()) {
+		memset(&sceUsbConfig.pspUsbDriver, 0, sizeof(PspUsbDriver));
+		usbDrv.NotifyRead("sceUsbbdUnregister");
+	}
+	return 0;
+}
+
+const HLEFunction sceUsbBus_driver[] =
+{
+	{0x23E51D8F, &WrapI_U<sceUsbbdReqSend>,          "sceUsbbdReqSend",                         'i', "x"  },
+	{0x913EC15D, &WrapI_U<sceUsbbdReqRecv>,          "sceUsbbdReqRecv",                         'i', "x"  },
+	{0x951A24CC, nullptr,                            "sceUsbbdClearFIFO",                       '?', ""   },
+	{0xB1644BE7, &WrapI_U<sceUsbbdRegister>,         "sceUsbbdRegister",                        'i', "x"  },
+	{0xC1E2A540, &WrapI_U<sceUsbbdUnregister>,       "sceUsbbdUnregister",                      'i', "x"  },
+	{0xC5E53685, nullptr,                            "sceUsbbdReqCancelAll",                    '?', ""   },
+	{0xCC57EC9D, nullptr,                            "sceUsbbdReqCancel",                       '?', ""   },
+	{0xE65441C1, nullptr,                            "sceUsbbdStall",                           '?', ""   },
+};
+
 void Register_sceUsb()
 {
 	RegisterHLEModule("sceUsbstor", ARRAY_SIZE(sceUsbstor), sceUsbstor);
 	RegisterHLEModule("sceUsbstorBoot", ARRAY_SIZE(sceUsbstorBoot), sceUsbstorBoot);
 	RegisterHLEModule("sceUsb", ARRAY_SIZE(sceUsb), sceUsb);
+	RegisterHLEModule("sceUsb_driver", ARRAY_SIZE(sceUsb), sceUsb);
+	RegisterHLEModule("sceUsbBus_driver", ARRAY_SIZE(sceUsbBus_driver), sceUsbBus_driver);
 }

@@ -378,7 +378,31 @@ static u32 sceKernelMemset(u32 addr, int value, u32 size) {
 
 // The POPS manager uses it to make a file descriptor it opened usable from user mode. Ours
 // aren't access-checked, so report no such UID and it skips that.
+//
+// usbpspcm.prx asks it about the thread an app registers with its devctl (0x03415001), and wants
+// the attribute (the u16 at 0x16 of the block) to have bit 1 when the caller is in user mode: the
+// thread is the app's to use. Only a thread gets a block for that, with a UID, and that attribute.
 static int sceKernelGetUIDcontrolBlock(SceUID uid, u32 controlBlockPtr) {
+	int type = 0;
+	if (kernelObjects.GetIDType(uid, &type) && type == SCE_KERNEL_TMID_Thread && Memory::IsValidRange(controlBlockPtr, 4)) {
+		// One block is enough: the caller reads it right away. It is made again if the memory went
+		// away (a state was loaded).
+		static u32 controlBlockAddr = 0;
+		const u32 blockSize = 0x20;
+		if (controlBlockAddr == 0 || kernelMemory.IsBlockFree(controlBlockAddr)) {
+			u32 size = blockSize;
+			controlBlockAddr = kernelMemory.Alloc(size, false, "UIDcontrolBlock");
+			if (controlBlockAddr == (u32)-1) {
+				controlBlockAddr = 0;
+				return hleLogError(Log::sceKernel, SCE_KERNEL_ERROR_NO_MEMORY, "no memory for a control block");
+			}
+		}
+		Memory::Memset(controlBlockAddr, 0, blockSize, "UIDcontrolBlock");
+		Memory::WriteUnchecked_U32(uid, controlBlockAddr + 0x0C);
+		Memory::WriteUnchecked_U16(0x0002, controlBlockAddr + 0x16);
+		Memory::WriteUnchecked_U32(controlBlockAddr, controlBlockPtr);
+		return hleLogDebug(Log::sceKernel, 0, "a block for the thread");
+	}
 	return hleLogDebug(Log::sceKernel, SCE_KERNEL_ERROR_UNKNOWN_UID, "no control blocks");
 }
 
@@ -413,14 +437,14 @@ const HLEFunction SysMemForKernel[] = {
 	{ 0X1C1FBFE7, &WrapI_IIIC<sceKernelCreateHeap>,                "sceKernelCreateHeap",                'i', "iixs",  HLE_KERNEL_SYSCALL },
 	{ 0x7158CE7E, &WrapI_ICIUU<sceKernelAllocPartitionMemory>,     "sceKernelAllocPartitionMemory",      'i', "isixx", HLE_KERNEL_SYSCALL },
 	{ 0XB6D61D02, &WrapI_I<sceKernelFreePartitionMemory>,          "sceKernelFreePartitionMemory",       'i', "i",     HLE_KERNEL_SYSCALL },
-	{ 0xF12A62F7, &WrapU_I<sceKernelGetBlockHeadAddr>,            "sceKernelGetBlockHeadAddr",          'x', "i",     HLE_KERNEL_SYSCALL },
+	{ 0xF12A62F7, &WrapU_I<sceKernelGetBlockHeadAddr>,             "sceKernelGetBlockHeadAddr",          'x', "i",     HLE_KERNEL_SYSCALL },
 	{ 0x9697CD32, &WrapU_I<sceKernelPartitionTotalFreeMemSize>,    "sceKernelPartitionTotalFreeMemSize", 'x', "i" ,    HLE_KERNEL_SYSCALL },
 	{ 0xE6581468, &WrapU_I<sceKernelPartitionMaxFreeMemSize>,      "sceKernelPartitionMaxFreeMemSize",   'x', "i" ,    HLE_KERNEL_SYSCALL },
 	{ 0X3FC9AE6A, &WrapU_V<sceKernelDevkitVersion>,                "sceKernelDevkitVersion",             'x', "" ,     HLE_KERNEL_SYSCALL },
 	{ 0X536AD5E1, &WrapU_V<sceKernelGetUidmanCB>,                  "sceKernelGetUidmanCB",               'i', "i" ,    HLE_KERNEL_SYSCALL },
 	{ 0X7B749390, &WrapI_IU<sceKernelFreeHeapMemory>,              "sceKernelFreeHeapMemory",            'i', "ix" ,   HLE_KERNEL_SYSCALL },
-	{ 0XEB7A74DB, &WrapI_IUU<sceKernelAllocHeapMemoryWithOption>,  "sceKernelAllocHeapMemoryWithOption", 'i', "ixp" ,  HLE_KERNEL_SYSCALL },
-	{ 0x6373995d, &WrapI_V<sceKernelGetModel>,                     "sceKernelGetModel",                  'i', "",      HLE_KERNEL_SYSCALL},  // 220
+	{ 0XEB7A74DB, &WrapI_IUU<sceKernelAllocHeapMemoryWithOption>,  "sceKernelAllocHeapMemoryWithOption", 'x', "iip" ,  HLE_KERNEL_SYSCALL },
+	{ 0x6373995d, &WrapI_V<sceKernelGetModel>,                     "sceKernelGetModel",                  'i', "",      HLE_KERNEL_SYSCALL },  // 220
 	{ 0x07C586A1, &WrapI_V<sceKernelGetModel>,                     "sceKernelGetModel",                  'i', "",      HLE_KERNEL_SYSCALL },  // 220
 	// The 5.xx NID for the same call.
 	{ 0xDA07DC6E, &WrapI_V<sceKernelGetModel>,                     "sceKernelGetModel",                  'i', "",      HLE_KERNEL_SYSCALL },
@@ -440,6 +464,11 @@ const HLEFunction SysMemForKernel[] = {
 	{ 0x310802A9, &WrapI_U<SysMemForKernel_310802A9>,              "SysMemForKernel_310802A9",           'i', "x",     HLE_KERNEL_SYSCALL },
 	{ 0xEF29061C, &WrapU_V<sceKernelGetGameInfo>,                  "sceKernelGetGameInfo",               'x', "",      HLE_KERNEL_SYSCALL },
 	{ 0x22A114DC, &WrapU_UUU<sceKernelMemset32>,                   "sceKernelMemset32",                  'x', "xxx",   HLE_KERNEL_SYSCALL },
+	{ 0x58148f07, &WrapI_IIIC<sceKernelCreateHeap>,                "sceKernelCreateHeap",                'i', "iixs",  HLE_KERNEL_SYSCALL },
+	{ 0x23d81675, &WrapI_II<sceKernelAllocHeapMemory>,             "sceKernelAllocHeapMemory",           'x', "ii",    HLE_KERNEL_SYSCALL },
+	{ 0xf2284ecc, &WrapI_IUU<sceKernelAllocHeapMemoryWithOption>,  "sceKernelAllocHeapMemoryWithOption", 'x', "iip" ,  HLE_KERNEL_SYSCALL },
+	{ 0xdd6512d0, &WrapI_I<sceKernelDeleteHeap>,                   "sceKernelDeleteHeap",                'i', "i" ,    HLE_KERNEL_SYSCALL },
+	{ 0x87c2ab85, &WrapI_IU<sceKernelFreeHeapMemory>,              "sceKernelFreeHeapMemory",            'i', "ix" ,   HLE_KERNEL_SYSCALL },
 };
 
 void Register_SysMemForKernel() {

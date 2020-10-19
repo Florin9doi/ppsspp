@@ -44,6 +44,7 @@
 #include "Core/HLE/sceKernel.h"
 #include "Core/HLE/sceKernelInterrupt.h"
 #include "Core/HLE/sceKernelMemory.h"
+#include "Core/HLE/sceKernelModule.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceKernelModule.h"
 #include "Core/HLE/scePower.h"
@@ -991,6 +992,7 @@ static u32 sceUtilityUnloadAvModule(u32 module) {
 }
 
 static u32 sceUtilityLoadModule(u32 module) {
+	ERROR_LOG(Log::sceUtility, "sceUtilityLoadModule(0x%x)", module);
 	int result = LoadModuleInternal(module, false);
 	// TODO: Each module has its own timing, technically, but this is a low-end.
 	if (module == 0x3FF) {
@@ -1062,6 +1064,11 @@ static int LoadModuleInternal(u32 module, bool av) {
 	if (info->notify) {
 		info->notify(1, address, allocSize);
 	}
+
+	if ((module & ~0xff) == 0x200) {
+		sceUtilityLoadUsbModule(module == 0x200 ? PSP_USB_MODULE_PSPCM : module - 0x1fe);
+	}
+
 	return 0;
 }
 
@@ -1831,18 +1838,36 @@ static int sceUtilityHtmlViewerGetStatus() {
 	return hleLogVerbose(Log::sceUtility, htmlViewerDialog->GetStatus());
 }
 
-static u32 sceUtilityLoadUsbModule(u32 module) {
+u32 sceUtilityLoadUsbModule(u32 module) {
 	if (module < 1 || module > 5) {
 		return hleLogError(Log::sceUtility, 0, "invalid module id");
 	}
-	return hleLogWarning(Log::sceUtility, 0, "UNIMPL");
+
+	ERROR_LOG(Log::sceUtility, "sceUtilityLoadUsbModule(0x%x)", module);
+	if (module == PSP_USB_MODULE_PSPCM) {
+		std::string error_string;
+		SceUID moduleId = KernelLoadModule("flash0:/kd/usbpspcm.prx", &error_string);
+		INFO_LOG(Log::sceUtility, "KernelLoadModule flash0:/kd/usbpspcm.prx : moduleId=%d", moduleId);
+		if (moduleId >= 0) {
+			int ret = sceKernelStartModule(moduleId, 0, 0, 0, 0);
+			INFO_LOG(Log::sceUtility, "sceKernelStartModule flash0:/kd/usbpspcm.prx = %d", ret);
+		}
+	}
+
+	return hleNoLog(0);
 }
 
 static u32 sceUtilityUnloadUsbModule(u32 module) {
 	if (module < 1 || module > 5) {
 		return hleLogError(Log::sceUtility, 0, "invalid module id");
 	}
-	return hleLogWarning(Log::sceUtility, 0, "UNIMPL");
+
+	ERROR_LOG(Log::sceUtility, "UNIMPL sceUtilityUnloadUsbModule(%i)", module);
+	if (module == PSP_USB_MODULE_PSPCM)
+		sceUtilityUnloadModule(0x200);
+	else
+		sceUtilityUnloadModule(0x1fe + module);
+	return hleNoLog(0);
 }
 
 static u32 VshHtmlViewerAcquireWorkspace(u32 stateAddr, u32 ownerAddr) {
