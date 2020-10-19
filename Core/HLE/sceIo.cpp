@@ -47,6 +47,7 @@
 #include "Core/HLE/sceKernel.h"
 #include "Core/HLE/sceUmd.h"
 #include "Core/HLE/sceChnnlsv.h"
+#include "Core/HLE/sceUsb.h"
 #include "Core/HW/Display.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/HW/MemoryStick.h"
@@ -223,6 +224,8 @@ public:
 		if (handle != -1)
 			pspFileSystem.CloseFile(handle);
 		pgd_close(pgdInfo);
+		if (drvFileArg != 0)
+			kernelMemory.Free(drvFileArg);
 	}
 	const char *GetName() override { return fullpath.c_str(); }
 	const char *GetTypeName() override { return GetStaticTypeName(); }
@@ -250,7 +253,7 @@ public:
 	}
 
 	void DoState(PointerWrap &p) override {
-		auto s = p.Section("FileNode", 1, 4);
+		auto s = p.Section("FileNode", 1, 5);
 		if (!s)
 			return;
 
@@ -311,6 +314,13 @@ public:
 			closingThread = 0;
 			closingHadWaiter = false;
 		}
+		if (s >= 5) {
+			Do(p, isPspCm);
+			Do(p, drvFileArg);
+		} else {
+			isPspCm = false;
+			drvFileArg = 0;
+		}
 	}
 
 	std::string fullpath;
@@ -346,6 +356,9 @@ public:
 	std::map<SceUID, u64> pausedWaits;
 
 	bool isTTY = false;
+	bool isPspCm = false;
+	// The PspIoDrvFileArg (guest memory) the registered driver of "usbpspcm0:" gets in its calls.
+	u32 drvFileArg = 0;
 };
 
 /******************************************************************************/
@@ -708,11 +721,183 @@ void __IoVblank() {
 	lastMemStickFatState = newFatState;
 }
 
+// The IO driver usbpspcm.prx registers with sceIoAddDrv (from its usb driver's start_func). Opens, reads,
+// writes and closes of "usbpspcm0:" are calls of the driver's functions, which talk to the bus through
+// sceUsbbdReqSend / sceUsbbdReqRecv.
+typedef struct {
+	u32 name;
+	u32 dev_type;
+	u32 unk2;
+	u32 description;
+	u32 funcs;
+} IoDrv;
+
+// The table of functions the driver points to with IoDrv::funcs. Each is the address of a function of the
+// driver in guest memory, 0 if it has none.
+typedef struct {
+	u32 IoInit;
+	u32 IoExit;
+	u32 IoOpen;
+	u32 IoClose;
+	u32 IoRead;
+	u32 IoWrite;
+	u32 IoLseek;
+	u32 IoIoctl;
+	u32 IoRemove;
+	u32 IoMkdir;
+	u32 IoRmdir;
+	u32 IoDopen;
+	u32 IoDread;
+	u32 IoDclose;
+	u32 IoGetstat;
+	u32 IoChstat;
+	u32 IoRename;
+	u32 IoChdir;
+	u32 IoMount;
+	u32 IoUmount;
+	u32 IoDevctl;
+	u32 IoUnk21;
+} PspIoDrvFuncs;
+static_assert(sizeof(PspIoDrvFuncs) == 22 * sizeof(u32), "the table has 22 functions");
+
+// A function of the table, to say which one a call is of.
+typedef u32 PspIoDrvFuncs::*IoDrvFuncPtr;
+
+static const char *const IODRV_USBPSPCM_NAME = "usbpspcm";
+// What is kept in guest memory for the driver: PspIoDrvArg { drv, arg } at 0, then the (empty) path
+// the driver gets in open.
+static const u32 IODRV_ARG_BLOCK_SIZE = 0x60;
+static const u32 IODRV_PATH_OFFSET = 0x10;
+// For the calls that come without a file (devctl): a PspIoDrvFileArg of its own, and the name of the device.
+static const u32 IODRV_DEVCTL_ARG_OFFSET = 0x20;
+static const u32 IODRV_DEVNAME_OFFSET = 0x40;
+// PspIoDrvFileArg { unk1, fs_num, drv (PspIoDrvArg *), unk2, arg }.
+static const u32 IODRV_FILE_ARG_SIZE = 0x20;
+
+static IoDrv gIoDrv;
+static u32 gIoDrvAddr = 0;      // the PspIoDrv in guest memory
+static u32 gIoDrvArgAddr = 0;   // the block above
+static bool gIoDrvIsPspCm = false;
+
+static bool IoDrvReady() {
+	return gIoDrvIsPspCm && gIoDrvArgAddr != 0 && PSPPointer<PspIoDrvFuncs>::Create(gIoDrv.funcs).IsValid();
+}
+
+// The address of a function of the driver, 0 if there is no driver or it has none.
+static u32 IoDrvFunction(IoDrvFuncPtr function) {
+	if (!IoDrvReady()) {
+		return 0;
+	}
+	return (*PSPPointer<PspIoDrvFuncs>::Create(gIoDrv.funcs)).*function;
+}
+
+enum class IoDrvCallKind {
+	// The result of the driver is the result of the syscall.
+	RESULT,
+	// A new fd: the driver's error is the result and the fd is released, or the fd is.
+	OPEN,
+	// The fd is released whatever the driver says.
+	CLOSE,
+};
+
+class IoDrvCallAction : public PSPAction {
+public:
+	IoDrvCallAction() {}
+	static PSPAction *Create() { return new IoDrvCallAction(); }
+	void Set(IoDrvCallKind kind, int fd) { kind_ = kind; fd_ = fd; }
+	void DoState(PointerWrap &p) override {
+		auto s = p.Section("IoDrvCallAction", 1);
+		if (!s)
+			return;
+		Do(p, kind_);
+		Do(p, fd_);
+	}
+	void run(MipsCall &call) override;
+
+private:
+	IoDrvCallKind kind_ = IoDrvCallKind::RESULT;
+	int fd_ = -1;
+};
+
+// The id of the action type, which is only registered when the first call is made: ids a save state
+// gives to the other modules' actions (sceMpeg's PostPutAction, ...) are restored over the ones handed out
+// at startup, so an id from __IoInit can end up being theirs. One taken later is past all of those.
+static int actionIoDrvCall = -1;
+
+void IoDrvCallAction::run(MipsCall &call) {
+	const s32 driverResult = (s32)currentMIPS->r[MIPS_REG_V0];
+	u32 error = 0;
+	// A driver that answers with an error at once (not connected yet, say) makes the app ask again
+	// and again, so this says it only when the result changes.
+	static s32 lastLoggedResult = 0;
+	if (driverResult != lastLoggedResult) {
+		INFO_LOG(Log::sceIo, "usbpspcm0: driver call (kind %d, fd %d) returned %08x", (int)kind_, fd_, (u32)driverResult);
+		lastLoggedResult = driverResult;
+	}
+	switch (kind_) {
+	case IoDrvCallKind::RESULT:
+		call.setReturnValue(driverResult);
+		break;
+	case IoDrvCallKind::OPEN:
+		if (driverResult < 0) {
+			ERROR_LOG(Log::sceIo, "usbpspcm0: the driver refused to open: %08x", driverResult);
+			__IoFreeFd(fd_, error);
+			call.setReturnValue(driverResult);
+		} else {
+			call.setReturnValue(fd_);
+		}
+		break;
+	case IoDrvCallKind::CLOSE:
+		__IoFreeFd(fd_, error);
+		call.setReturnValue(driverResult < 0 ? driverResult : (int)error);
+		break;
+	}
+}
+
+// Runs a function of the driver on the calling thread once the syscall returns. The result of the
+// syscall is then set from what the driver returned (see IoDrvCallAction).
+static bool IoDrvCall(IoDrvFuncPtr function, int argc, const u32 *args, IoDrvCallKind kind, int fd) {
+	const u32 func = IoDrvFunction(function);
+	if (func == 0 || !Memory::IsValidAddress(func)) {
+		// Calling it would jump to nowhere.
+		ERROR_LOG(Log::sceIo, "usbpspcm: the driver has no such function (%08x)", func);
+		return false;
+	}
+	if (actionIoDrvCall < 0) {
+		actionIoDrvCall = __KernelRegisterActionType(IoDrvCallAction::Create);
+	}
+	IoDrvCallAction *action = (IoDrvCallAction *)__KernelCreateAction(actionIoDrvCall);
+	action->Set(kind, fd);
+	hleEnqueueCall(func, argc, args, action);
+	return true;
+}
+
+// Gives a file the argument block its driver calls take. False if there is no memory for it.
+static bool IoDrvPrepareFile(FileNode *f) {
+	u32 size = IODRV_FILE_ARG_SIZE;
+	u32 addr = kernelMemory.Alloc(size, false, "usbpspcm file arg");
+	if (addr == (u32)-1 || addr == 0) {
+		return false;
+	}
+	Memory::Memset(addr, 0, IODRV_FILE_ARG_SIZE, "UsbPspcmFileArg");
+	Memory::WriteUnchecked_U32(0, addr + 0);              // unk1
+	Memory::WriteUnchecked_U32(0, addr + 4);              // fs_num: "usbpspcm0:" is unit 0
+	Memory::WriteUnchecked_U32(gIoDrvArgAddr, addr + 8);  // drv
+	f->drvFileArg = addr;
+	return true;
+}
+
 void __IoInit() {
 	asyncNotifyEvent = CoreTiming::RegisterEvent("IoAsyncNotify", __IoAsyncNotify);
 	syncNotifyEvent = CoreTiming::RegisterEvent("IoSyncNotify", __IoSyncNotify);
 
 	__KernelListenThreadEnd(&TellFsThreadEnded);
+
+	actionIoDrvCall = -1;
+	gIoDrvIsPspCm = false;
+	gIoDrvAddr = 0;
+	gIoDrvArgAddr = 0;
+	memset(&gIoDrv, 0, sizeof(gIoDrv));
 
 	memset(fds, 0, sizeof(fds));
 	g_fatmsOemValue = 0;
@@ -829,6 +1014,23 @@ void __IoDoState(PointerWrap &p) {
 		Do(p, asyncDefaultPriority);
 	} else {
 		asyncDefaultPriority = -1;
+	}
+
+	if (s >= 6) {
+		Do(p, gIoDrvIsPspCm);
+		Do(p, gIoDrvAddr);
+		Do(p, gIoDrvArgAddr);
+		p.DoVoid(&gIoDrv, (int)sizeof(gIoDrv));
+		Do(p, actionIoDrvCall);
+	} else {
+		gIoDrvIsPspCm = false;
+		gIoDrvAddr = 0;
+		gIoDrvArgAddr = 0;
+		memset(&gIoDrv, 0, sizeof(gIoDrv));
+		actionIoDrvCall = -1;
+	}
+	if (actionIoDrvCall >= 0) {
+		__KernelRestoreActionType(actionIoDrvCall, IoDrvCallAction::Create);
 	}
 }
 
@@ -1214,6 +1416,10 @@ static bool __IoRead(int &result, int id, u32 data_addr, int size, int &us) {
 		if (!(f->openMode & FILEACCESS_READ)) {
 			result = SCE_KERNEL_ERROR_BADF;
 			return true;
+		} else if (f->isPspCm) {
+			// Only the driver reads from the device (sceIoRead calls it): not through the async path.
+			result = SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED;
+			return true;
 		} else if (size < 0) {
 			result = SCE_KERNEL_ERROR_ILLEGAL_ADDR;
 			return true;
@@ -1295,6 +1501,21 @@ static u32 sceIoRead(int id, u32 data_addr, int size) {
 		if (__IsInInterrupt()) {
 			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_CONTEXT, "inside interrupt");
 		}
+	}
+
+	if (f->isPspCm && f->drvFileArg != 0 && IoDrvReady()) {
+		if (!(f->openMode & FILEACCESS_READ)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_BADF, "not opened for reading");
+		}
+		if (size < 0) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "negative size");
+		}
+		// The driver fills the buffer, and what it returns is what the app gets.
+		u32 args[] = { f->drvFileArg, data_addr, (u32)size };
+		if (!IoDrvCall(&PspIoDrvFuncs::IoRead, ARRAY_SIZE(args), args, IoDrvCallKind::RESULT, id)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED, "the driver has no such function");
+		}
+		return hleLogDebug(Log::sceIo, 0, "read by the driver");
 	}
 
 	int result;
@@ -1406,6 +1627,11 @@ static bool __IoWrite(int &result, int id, u32 data_addr, int size, int &us) {
 			result = validSize;
 			return true;
 		}
+		if (f->isPspCm) {
+			// Only the driver writes to the device (sceIoWrite calls it): not through the async path.
+			result = SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED;
+			return true;
+		}
 
 		bool useThread = __KernelIsDispatchEnabled() && ioManagerThreadEnabled && size > IO_THREAD_MIN_DATA_SIZE;
 		if (useThread) {
@@ -1448,6 +1674,21 @@ static u32 sceIoWrite(int id, u32 data_addr, int size) {
 		if (__IsInInterrupt()) {
 			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_CONTEXT, "inside interrupt");
 		}
+	}
+
+	if (f && f->isPspCm && f->drvFileArg != 0 && IoDrvReady()) {
+		if (!(f->openMode & FILEACCESS_WRITE)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_BADF, "not opened for writing");
+		}
+		if (size < 0) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "negative size");
+		}
+		// The driver frames the data and sends it through sceUsbbdReqSend.
+		u32 args[] = { f->drvFileArg, data_addr, (u32)size };
+		if (!IoDrvCall(&PspIoDrvFuncs::IoWrite, ARRAY_SIZE(args), args, IoDrvCallKind::RESULT, id)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED, "the driver has no such function");
+		}
+		return hleLogDebug(Log::sceIo, 0, "written by the driver");
 	}
 
 	int result;
@@ -1516,7 +1757,7 @@ static u32 sceIoGetDevType(int id) {
 	if (f) {
 		// TODO: When would this return PSP_DEV_TYPE_ALIAS?
 		WARN_LOG(Log::sceIo, "sceIoGetDevType(%d - %s)", id, f->fullpath.c_str());
-		if (f->isTTY)
+		if (f->isTTY || f->isPspCm)
 			result = (u32)PSPDevType::FILE;
 		else
 			result = (u32)pspFileSystem.DevType(f->handle) & (u32)PSPDevType::EMU_MASK;
@@ -1726,6 +1967,7 @@ static FileNode *__IoOpen(int &error, const char *filename, int flags, int mode)
 	PSPFileInfo info;
 	int h = -1;
 	bool isTTY = false;
+	bool isPspCm = false;
 	// TODO: Technically, tty1, etc. too and space doesn't matter.
 	if (startsWithNoCase(filename, "tty0:")) {
 		info.name = filename;
@@ -1742,6 +1984,17 @@ static FileNode *__IoOpen(int &error, const char *filename, int flags, int mode)
 		info.exists = true;
 
 		isTTY = true;
+	} else if (startsWithNoCase(filename, "usbpspcm0:")) {
+		// There is nothing behind it until usbpspcm.prx registers its driver (sceIoAddDrv).
+		if (!IoDrvReady()) {
+			error = SCE_KERNEL_ERROR_NODEV;
+			return nullptr;
+		}
+		info.name = filename;
+		info.access = 0777;
+		info.exists = true;
+
+		isPspCm = true;
 	} else {
 		h = pspFileSystem.OpenFile(filename, (FileAccess)(access | (int)FileAccess::FILEACCESS_PPSSPP_QUIET));
 		if (h < 0) {
@@ -1756,12 +2009,13 @@ static FileNode *__IoOpen(int &error, const char *filename, int flags, int mode)
 	f->handle = h;
 	f->fullpath = filename;
 	f->asyncResult = h;
-	if (isTTY) {
+	if (isTTY || isPspCm) {
 		f->info = info;
 		f->infoReady = true;
 	}
 	f->openMode = access;
 	f->isTTY = isTTY;
+	f->isPspCm = isPspCm;
 
 	f->npdrm = (flags & PSP_O_NPDRM)? true: false;
 	f->pgd_offset = 0;
@@ -1809,8 +2063,23 @@ static u32 sceIoOpen(const char *filename, int flags, int mode) {
 		return hleDelayResult(hleLogError(Log::sceIo, id, "out of fds"), "file opened", 1000);
 	} else {
 		asyncParams[id].priority = asyncDefaultPriority;
+		if (f->isPspCm && IoDrvReady()) {
+			if (!IoDrvPrepareFile(f)) {
+				u32 freeError;
+				__IoFreeFd(id, freeError);
+				return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_NO_MEMORY, "no memory for the driver's file");
+			}
+			// The driver gets what follows the name of the device, nothing here, and decides if it opens.
+			u32 args[] = { f->drvFileArg, gIoDrvArgAddr + IODRV_PATH_OFFSET, (u32)flags, (u32)mode };
+			if (!IoDrvCall(&PspIoDrvFuncs::IoOpen, ARRAY_SIZE(args), args, IoDrvCallKind::OPEN, id)) {
+				u32 freeError;
+				__IoFreeFd(id, freeError);
+				return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED, "the driver can't open");
+			}
+			return hleLogDebug(Log::sceIo, id, "opened by the driver");
+		}
 		IFileSystem *sys = pspFileSystem.GetSystemFromFilename(filename);
-		if (sys && !f->isTTY && (sys->DevType(f->handle) & (PSPDevType::BLOCK | PSPDevType::EMU_LBN))) {
+		if (sys && !f->isTTY && !f->isPspCm && (sys->DevType(f->handle) & (PSPDevType::BLOCK | PSPDevType::EMU_LBN))) {
 			// These are fast to open, no delay or even rescheduling happens.
 			return hleLogDebug(Log::sceIo, id);
 		}
@@ -1850,6 +2119,14 @@ static u32 sceIoClose(int id) {
 		}
 	}
 	// Closing the memory stick's raw device doesn't reschedule (pspautotests io/msstor/msstor).
+	if (f && f->isPspCm && f->drvFileArg != 0 && IoDrvReady()) {
+		// The driver closes first, the fd goes once it returned.
+		u32 args[] = { f->drvFileArg };
+		if (!IoDrvCall(&PspIoDrvFuncs::IoClose, ARRAY_SIZE(args), args, IoDrvCallKind::CLOSE, id)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED, "the driver has no such function");
+		}
+		return hleLogDebug(Log::sceIo, 0, "closed by the driver");
+	}
 	const bool rawMemstick = f && startsWithNoCase(f->fullpath, "msstor");
 	__IoFreeFd(id, error);
 	if (rawMemstick) {
@@ -2443,6 +2720,20 @@ static u32 sceIoDevctl(const char *name, int cmd, u32 argAddr, int argLen, u32 o
 		}
 	}
 
+	if (!strcmp(name, "usbpspcm:")) {
+		if (!IoDrvReady()) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_NODEV, "no driver registered");
+		}
+		u32 args[] = {
+			gIoDrvArgAddr + IODRV_DEVCTL_ARG_OFFSET, gIoDrvArgAddr + IODRV_DEVNAME_OFFSET,
+				(u32)cmd, argAddr, (u32)argLen, outPtr, (u32)outLen
+		};
+		if (!IoDrvCall(&PspIoDrvFuncs::IoDevctl, ARRAY_SIZE(args), args, IoDrvCallKind::RESULT, -1)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED, "the driver has no such function");
+		}
+		return hleLogDebug(Log::sceIo, 0, "devctl %08x by the driver", cmd);
+	}
+
 	if (!strcmp(name, "kemulator:") || !strcmp(name, "emulator:")) {
 		// Emulator special tricks!
 		
@@ -2993,6 +3284,76 @@ static bool IsSaveDataRoot(std::string_view path) {
 		path.remove_suffix(1);
 	}
 	return equalsNoCase(path, "PSP/SAVEDATA");
+}
+
+static int sceIoAddDrv(u32 drvAddr) {
+	auto ioDrv = PSPPointer<IoDrv>::Create(drvAddr);
+	if (!ioDrv.IsValid()) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "bad driver pointer");
+	}
+	ioDrv.NotifyRead("sceIoAddDrv");
+	const IoDrv drv = *ioDrv;
+	const char *name = Memory::IsValidAddress(drv.name) ? Memory::GetCharPointer(drv.name) : "";
+	INFO_LOG(Log::sceIo, "sceIoAddDrv(%08x): name = %s, dev_type = %08x, unk2 = %08x, funcs = %08x", drvAddr, name, drv.dev_type, drv.unk2, drv.funcs);
+
+	const auto funcs = PSPPointer<PspIoDrvFuncs>::Create(drv.funcs);
+	if (funcs.IsValid()) {
+		INFO_LOG(Log::sceIo, "    funcs: init = %08x, exit = %08x, open = %08x, close = %08x, read = %08x, write = %08x, lseek = %08x, ioctl = %08x",
+			funcs->IoInit, funcs->IoExit, funcs->IoOpen, funcs->IoClose, funcs->IoRead, funcs->IoWrite, funcs->IoLseek, funcs->IoIoctl);
+		INFO_LOG(Log::sceIo, "           remove = %08x, mkdir = %08x, rmdir = %08x, dopen = %08x, dread = %08x, dclose = %08x, getstat = %08x, chstat = %08x",
+			funcs->IoRemove, funcs->IoMkdir, funcs->IoRmdir, funcs->IoDopen, funcs->IoDread, funcs->IoDclose, funcs->IoGetstat, funcs->IoChstat);
+		INFO_LOG(Log::sceIo, "           rename = %08x, chdir = %08x, mount = %08x, umount = %08x, devctl = %08x, unk21 = %08x",
+			funcs->IoRename, funcs->IoChdir, funcs->IoMount, funcs->IoUmount, funcs->IoDevctl, funcs->IoUnk21);
+	} else {
+		WARN_LOG(Log::sceIo, "    funcs = %08x: the table isn't in valid memory", drv.funcs);
+	}
+
+	// Only the one of usbpspcm.prx is used for now.
+	if (strcmp(name, IODRV_USBPSPCM_NAME) != 0 || !funcs.IsValid()) {
+		WARN_LOG(Log::sceIo, "sceIoAddDrv: ignoring driver %s", name);
+		return 0;
+	}
+
+	if (gIoDrvArgAddr == 0) {
+		u32 size = IODRV_ARG_BLOCK_SIZE;
+		u32 addr = kernelMemory.Alloc(size, false, "usbpspcm io driver");
+		if (addr == (u32)-1 || addr == 0) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_NO_MEMORY, "no memory for the driver");
+		}
+		Memory::Memset(addr, 0, IODRV_ARG_BLOCK_SIZE, "UsbPspcmDrvArg");
+		gIoDrvArgAddr = addr;
+	}
+	gIoDrv = drv;
+	gIoDrvAddr = drvAddr;
+	gIoDrvIsPspCm = true;
+	Memory::WriteUnchecked_U32(drvAddr, gIoDrvArgAddr + 0); // PspIoDrvArg.drv
+	Memory::WriteUnchecked_U32(0, gIoDrvArgAddr + 4);       // PspIoDrvArg.arg: the driver's own
+	Memory::WriteUnchecked_U8(0, gIoDrvArgAddr + IODRV_PATH_OFFSET);
+	Memory::WriteUnchecked_U32(0, gIoDrvArgAddr + IODRV_DEVCTL_ARG_OFFSET + 0);               // unk1
+	Memory::WriteUnchecked_U32(0, gIoDrvArgAddr + IODRV_DEVCTL_ARG_OFFSET + 4);               // fs_num
+	Memory::WriteUnchecked_U32(gIoDrvArgAddr, gIoDrvArgAddr + IODRV_DEVCTL_ARG_OFFSET + 8);   // drv
+	Memory::Memcpy(gIoDrvArgAddr + IODRV_DEVNAME_OFFSET, "usbpspcm:", 10, "UsbPspcmDevName");
+
+	// The init function of the driver (the PspIoDrvArg is its argument). The result of sceIoAddDrv stays 0.
+	const u32 initFunc = IoDrvFunction(&PspIoDrvFuncs::IoInit);
+	if (initFunc != 0) {
+		u32 args[] = { gIoDrvArgAddr };
+		hleEnqueueCall(initFunc, ARRAY_SIZE(args), args);
+	}
+	return hleLogInfo(Log::sceIo, 0);
+}
+
+static int sceIoDelDrv(const char *name) {
+	INFO_LOG(Log::sceIo, "sceIoDelDrv(%s)", name ? name : "(null)");
+	if (name && strcmp(name, IODRV_USBPSPCM_NAME) == 0 && gIoDrvIsPspCm) {
+		const u32 exitFunc = IoDrvFunction(&PspIoDrvFuncs::IoExit);
+		gIoDrvIsPspCm = false;
+		if (exitFunc != 0) {
+			u32 args[] = { gIoDrvArgAddr };
+			hleEnqueueCall(exitFunc, ARRAY_SIZE(args), args);
+		}
+	}
+	return 0;
 }
 
 static u32 sceIoDopen(const char *path) {
@@ -3776,6 +4137,16 @@ u32 sceIoIoctl(u32 id, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 ou
 			return hleLogDebugOrError(Log::sceIo, result);
 		}
 	}
+	u32 fdError;
+	FileNode *pspcmFile = __IoGetFd(id, fdError);
+	if (pspcmFile && pspcmFile->isPspCm && pspcmFile->drvFileArg != 0 && IoDrvReady()) {
+		// The driver's: its own commands (0x03416102, ...).
+		u32 args[] = { pspcmFile->drvFileArg, cmd, indataPtr, inlen, outdataPtr, outlen };
+		if (!IoDrvCall(&PspIoDrvFuncs::IoIoctl, ARRAY_SIZE(args), args, IoDrvCallKind::RESULT, id)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED, "the driver has no such function");
+		}
+		return hleLogDebug(Log::sceIo, 0, "ioctl %08x by the driver", cmd);
+	}
 	int usec = 0;
 	int result = __IoIoctl(id, cmd, indataPtr, inlen, outdataPtr, outlen, usec);
 	if (usec != 0) {
@@ -3991,8 +4362,8 @@ const HLEFunction IoFileMgrForKernel[] = {
 	{0XA905B705, nullptr,                               "sceIoCloseAll",               '?', ""        },
 	{0X411106BA, nullptr,                               "sceIoGetThreadCwd",           '?', ""        },
 	{0XCB0A151F, nullptr,                               "sceIoChangeThreadCwd",        '?', ""        },
-	{0X8E982A74, nullptr,                               "sceIoAddDrv",                 '?', ""        },
-	{0XC7F35804, nullptr,                               "sceIoDelDrv",                 '?', ""        },
+	{0X8E982A74, &WrapI_U<sceIoAddDrv>,                 "sceIoAddDrv",                 'i', "x",      HLE_KERNEL_SYSCALL },
+	{0XC7F35804, &WrapI_C<sceIoDelDrv>,                 "sceIoDelDrv",                 'i', "s",      HLE_KERNEL_SYSCALL },
 	{0X3C54E908, nullptr,                               "sceIoReopen",                 '?', ""        },
 	{0xB29DDF9C, &WrapU_C<sceIoDopen>,                  "sceIoDopen",                  'i', "s",      HLE_KERNEL_SYSCALL },
 	{0xE3EB004C, &WrapU_IU<sceIoDread>,                 "sceIoDread",                  'i', "ix",     HLE_KERNEL_SYSCALL },

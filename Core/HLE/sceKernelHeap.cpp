@@ -59,6 +59,40 @@ static int sceKernelCreateHeap(int partitionId, int size, int flags, const char 
 	// Only partitions 1-6 exist, and anything else is ILLEGAL_PARTITION rather than the
 	// ILLEGAL_ARGUMENT this used to return. Note the test can't cover partition 5: creating a
 	// heap in the volatile partition takes a real PSP down hard enough to need a reboot.
+
+	if (strcmp(Name, "SceUsbPspcmUnit") == 0) {
+		/*
+		TODO:
+		before:
+		HLE\sceKernelHeap.cpp:94 K 401=sceKernelCreateHeap(1, 8908, 00000001, SceUsbPspcmUnit)
+		HLE\sceKernelHeap.cpp:115 K 08027800=sceKernelAllocHeapMemory(401, 244)
+		HLE\sceKernelHeap.cpp:199 K 134371264=sceKernelAllocHeapMemoryWithOption(401, 00002000, 09ffd4b0[00000008])
+		HLE\sceKernelHeap.cpp:199 K 134371008=sceKernelAllocHeapMemoryWithOption(401, 000000c0, 09ffd4b0[00000008])
+		HLE\sceKernelHeap.cpp:115 K 080256a0=sceKernelAllocHeapMemory(401, 24)
+		Util\BlockAllocator.cpp:400 -----------
+		Util\BlockAllocator.cpp:404 Block: 08025680 - 080256a0 size 00000020 taken=0 tag=(untitled)
+		Util\BlockAllocator.cpp:404 Block: 080256a0 - 080256c0 size 00000020 taken=1 tag=---
+		Util\BlockAllocator.cpp:404 Block: 080256c0 - 080257c0 size 00000100 taken=1 tag=---
+		Util\BlockAllocator.cpp:404 Block: 080257c0 - 08027800 size 00002040 taken=1 tag=---
+		Util\BlockAllocator.cpp:404 Block: 08027800 - 08027900 size 00000100 taken=1 tag=---
+		Util\BlockAllocator.cpp:406 -----------
+		Util\BlockAllocator.cpp:138 Block Allocator (08025680-08027900) failed to allocate 256 (00000100) bytes of contiguous memory
+		HLE\sceKernelHeap.cpp:113 K 00000000=sceKernelAllocHeapMemory(401, 244): failed to allocate 244 bytes
+
+		after:
+		HLE\sceKernelHeap.cpp:115 K 381=sceKernelCreateHeap(1, 8908, 00000001, SceUsbPspcmUnit)
+		HLE\sceKernelHeap.cpp:136 K 0802e000=sceKernelAllocHeapMemory(381, 244)
+		HLE\sceKernelHeap.cpp:220 K 0802bfc0=sceKernelAllocHeapMemoryWithOption(381, 8192, 09fffb80[00000008])
+		HLE\sceKernelHeap.cpp:220 K 0802bec0=sceKernelAllocHeapMemoryWithOption(381, 192, 09fffb80[00000008])
+		HLE\sceKernelHeap.cpp:136 K 0802bea0=sceKernelAllocHeapMemory(381, 24)
+		HLE\sceKernelHeap.cpp:136 K 0802bda0=sceKernelAllocHeapMemory(381, 244)
+		HLE\sceKernelHeap.cpp:220 K 08029d40=sceKernelAllocHeapMemoryWithOption(381, 8192, 09fffb80[00000008])
+		HLE\sceKernelHeap.cpp:220 K 08029c40=sceKernelAllocHeapMemoryWithOption(381, 192, 09fffb80[00000008])
+		HLE\sceKernelHeap.cpp:136 K 0802bd80=sceKernelAllocHeapMemory(381, 24)
+		*/
+		size *= 2;
+	}
+
 	if (partitionId < 1 || partitionId > 6)
 		return hleLogWarning(Log::sceKernel, SCE_KERNEL_ERROR_ILLEGAL_PARTITION, "invalid partition %d", partitionId);
 
@@ -244,7 +278,31 @@ static u32 sceKernelMemset(u32 addr, int value, u32 size) {
 
 // The POPS manager uses it to make a file descriptor it opened usable from user mode. Ours
 // aren't access-checked, so report no such UID and it skips that.
+//
+// usbpspcm.prx asks it about the thread an app registers with its devctl (0x03415001), and wants
+// the attribute (the u16 at 0x16 of the block) to have bit 1 when the caller is in user mode: the
+// thread is the app's to use. Only a thread gets a block for that, with a UID, and that attribute.
 static int sceKernelGetUIDcontrolBlock(SceUID uid, u32 controlBlockPtr) {
+	int type = 0;
+	if (kernelObjects.GetIDType(uid, &type) && type == SCE_KERNEL_TMID_Thread && Memory::IsValidRange(controlBlockPtr, 4)) {
+		// One block is enough: the caller reads it right away. It is made again if the memory went
+		// away (a state was loaded).
+		static u32 controlBlockAddr = 0;
+		const u32 blockSize = 0x20;
+		if (controlBlockAddr == 0 || kernelMemory.IsBlockFree(controlBlockAddr)) {
+			u32 size = blockSize;
+			controlBlockAddr = kernelMemory.Alloc(size, false, "UIDcontrolBlock");
+			if (controlBlockAddr == (u32)-1) {
+				controlBlockAddr = 0;
+				return hleLogError(Log::sceKernel, SCE_KERNEL_ERROR_NO_MEMORY, "no memory for a control block");
+			}
+		}
+		Memory::Memset(controlBlockAddr, 0, blockSize, "UIDcontrolBlock");
+		Memory::WriteUnchecked_U32(uid, controlBlockAddr + 0x0C);
+		Memory::WriteUnchecked_U16(0x0002, controlBlockAddr + 0x16);
+		Memory::WriteUnchecked_U32(controlBlockAddr, controlBlockPtr);
+		return hleLogDebug(Log::sceKernel, 0, "a block for the thread");
+	}
 	return hleLogDebug(Log::sceKernel, SCE_KERNEL_ERROR_UNKNOWN_UID, "no control blocks");
 }
 
@@ -285,7 +343,7 @@ const HLEFunction SysMemForKernel[] = {
 	{ 0X3FC9AE6A, &WrapU_V<sceKernelDevkitVersion>,                "sceKernelDevkitVersion",             'x', "" ,     HLE_KERNEL_SYSCALL },
 	{ 0X536AD5E1, &WrapU_V<sceKernelGetUidmanCB>,                  "sceKernelGetUidmanCB",               'i', "i" ,    HLE_KERNEL_SYSCALL },
 	{ 0X7B749390, &WrapI_IU<sceKernelFreeHeapMemory>,              "sceKernelFreeHeapMemory",            'i', "ix" ,   HLE_KERNEL_SYSCALL },
-	{ 0XEB7A74DB, &WrapI_IUU<sceKernelAllocHeapMemoryWithOption>,  "sceKernelAllocHeapMemoryWithOption", 'i', "ixp" ,  HLE_KERNEL_SYSCALL },
+	{ 0XEB7A74DB, &WrapI_IUU<sceKernelAllocHeapMemoryWithOption>,  "sceKernelAllocHeapMemoryWithOption", 'x', "iip" ,  HLE_KERNEL_SYSCALL },
 	{ 0x6373995d, &WrapI_V<sceKernelGetModel>,                     "sceKernelGetModel",                  'i', "",      HLE_KERNEL_SYSCALL},  // 220
 	{ 0x07C586A1, &WrapI_V<sceKernelGetModel>,                     "sceKernelGetModel",                  'i', "",      HLE_KERNEL_SYSCALL },  // 220
 	// The 5.xx NID for the same call.
@@ -306,6 +364,17 @@ const HLEFunction SysMemForKernel[] = {
 	{ 0x310802A9, &WrapI_U<SysMemForKernel_310802A9>,              "SysMemForKernel_310802A9",           'i', "x",     HLE_KERNEL_SYSCALL },
 	{ 0xEF29061C, &WrapU_V<sceKernelGetGameInfo>,                  "sceKernelGetGameInfo",               'x', "",      HLE_KERNEL_SYSCALL },
 	{ 0x22A114DC, &WrapU_UUU<sceKernelMemset32>,                   "sceKernelMemset32",                  'x', "xxx",   HLE_KERNEL_SYSCALL },
+	{ 0x191c6f98, nullptr,                                         "sceKernelUnk1",                      '?', ""   },
+	{ 0x96bfe779, nullptr,                                         "sceKernelUnk2",                      '?', ""   },
+	{ 0x9baa857e, nullptr,                                         "sceKernelUnk3",                      '?', ""   },
+	{ 0xc2a8c491, nullptr,                                         "sceKernelUnk4",                      '?', ""   },
+	{ 0xc6a782da, nullptr,                                         "sceKernelUnk5",                      '?', ""   },
+	{ 0xf5780daa, nullptr,                                         "sceKernelUnk6",                      '?', ""   },
+	{ 0x58148f07, &WrapI_IIIC<sceKernelCreateHeap>,                "sceKernelCreateHeap",                'i', "iixs",  HLE_KERNEL_SYSCALL },
+	{ 0x23d81675, &WrapI_II<sceKernelAllocHeapMemory>,             "sceKernelAllocHeapMemory",           'x', "ii",    HLE_KERNEL_SYSCALL },
+	{ 0xf2284ecc, &WrapI_IUU<sceKernelAllocHeapMemoryWithOption>,  "sceKernelAllocHeapMemoryWithOption", 'x', "iip" ,  HLE_KERNEL_SYSCALL },
+	{ 0xdd6512d0, &WrapI_I<sceKernelDeleteHeap>,                   "sceKernelDeleteHeap",                'i', "i" ,    HLE_KERNEL_SYSCALL },
+	{ 0x87c2ab85, &WrapI_IU<sceKernelFreeHeapMemory>,              "sceKernelFreeHeapMemory",            'i', "ix" ,   HLE_KERNEL_SYSCALL },
 };
 
 void Register_SysMemForKernel() {
