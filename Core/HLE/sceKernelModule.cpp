@@ -4519,6 +4519,10 @@ SceUID sceKernelLoadModuleBufferUsbWlan(u32 size, u32 bufPtr, u32 flags, u32 lmo
 	return hleNoLog(module->GetUID());
 }
 
+static SceUID sceKernelLoadModuleBufferMs(u32 size, u32 bufPtr, u32 flags, u32 lmoptionPtr) {
+	return sceKernelLoadModuleBufferUsbWlan(size, bufPtr, flags, lmoptionPtr);
+}
+
 static u32 sceKernelQueryModuleInfo(u32 uid, u32 infoAddr)
 {
 	DEBUG_LOG(Log::sceModule, "sceKernelQueryModuleInfo(%i, %08x)", uid, infoAddr);
@@ -4674,7 +4678,8 @@ const HLEFunction ModuleMgrForUser[] = {
 	{0XF2D8D1B4, &WrapU_CUU<sceKernelLoadModuleNpDrm>,                  "sceKernelLoadModuleNpDrm",                'x', "sxx"    },
 	{0XE4C4211C, nullptr,                                               "sceKernelLoadModuleWithBlockOffset",      '?', ""       },
 	{0XFBE27467, nullptr,                                               "sceKernelLoadModuleByIDWithBlockOffset",  '?', ""       },
-	{0XD2FBC957, &WrapU_UU<sceKernelGetModuleGPByAddress>,              "sceKernelGetModuleGPByAddress",          'x', "xx"     },
+	{0XD2FBC957, &WrapU_UU<sceKernelGetModuleGPByAddress>,              "sceKernelGetModuleGPByAddress",           'x', "xx"     },
+	{0X1196472E, &WrapI_UUUU<sceKernelLoadModuleBufferMs>,              "sceKernelLoadModuleBufferMs",             'i', "xxxx"   },
 };
 
 const HLEFunction ModuleMgrForKernel[] = {

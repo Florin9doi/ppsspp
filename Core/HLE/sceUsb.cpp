@@ -15,6 +15,8 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include <cstring>
+
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
 #include "Core/CoreTiming.h"
@@ -24,6 +26,7 @@
 #include "Core/HLE/KernelWaitHelpers.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceUsb.h"
+#include "Core/HLE/sceUsbDmb.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/Reporting.h"
 
@@ -158,12 +161,18 @@ void __UsbDoState(PointerWrap &p) {
 
 static int sceUsbStart(const char* driverName, u32 argsSize, u32 argsPtr) {
 	usbStarted = true;
+	if (driverName && !strcmp(driverName, "USBDmbDriver")) {
+		__UsbDmbDriverStarted(true);
+	}
 	UsbUpdateState();
 	return hleLogInfo(Log::HLE, 0);
 }
 
 static int sceUsbStop(const char* driverName, u32 argsSize, u32 argsPtr) {
 	usbStarted = false;
+	if (driverName && !strcmp(driverName, "USBDmbDriver")) {
+		__UsbDmbDriverStarted(false);
+	}
 	UsbUpdateState();
 	return hleLogInfo(Log::HLE, 0);
 }

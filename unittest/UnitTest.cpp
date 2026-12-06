@@ -159,6 +159,9 @@
 #endif
 #include "Common/Net/Resolve.h"
 
+#include "Core/HW/AvcDecoder.h"
+#include "Core/HLE/sceMpeg.h"
+#include "Core/HW/TDmb.h"
 #include "unittest/JitHarness.h"
 #include "unittest/TestVertexJit.h"
 #include "unittest/UnitTest.h"
@@ -5208,6 +5211,68 @@ static bool TestRequestManager() {
 	return true;
 }
 
+// The emulated DMB tuner's H.264 encoder: what FFmpeg decodes must be exactly what was drawn, and the
+// parameter sets must have the sizes the DMB app copies them with. Then the transport stream.
+static bool TestTDmb() {
+	// Registers ffmpeg's codecs, which old ffmpeg needs before AvcDecoder can find one.
+	__MpegInit();
+	EXPECT_TRUE(AvcDecoder::IsAvailable());
+	std::unique_ptr<TDmb::Picture> pic(new TDmb::Picture());
+	for (int pattern = 0; pattern < 4; pattern++) {
+		TDmb::Service service = { "test", 1, 1, pattern, pattern + 1 };
+		TDmb::H264Encoder encoder;
+		EXPECT_EQ_INT(encoder.Sps().size(), 9);
+		EXPECT_EQ_INT(encoder.Pps().size(), 5);
+		AvcDecoder decoder;
+		for (uint32_t frame = 0; frame < 2 * TDmb::IDR_INTERVAL; frame++) {
+			TDmb::DrawPicture(service, frame, pic.get());
+			std::vector<uint8_t> au;
+			if (frame == 0) {
+				for (const std::vector<uint8_t> *ps : { &encoder.Sps(), &encoder.Pps() }) {
+					au.insert(au.end(), { 0, 0, 0, 1 });
+					au.insert(au.end(), ps->begin(), ps->end());
+				}
+			}
+			encoder.Encode(*pic, frame % TDmb::IDR_INTERVAL == 0, &au);
+			if (!decoder.Decode(au.data(), (int)au.size())) {
+				printf("TDmb: pattern %d frame %d (%d bytes) didn't decode\n", pattern, frame, (int)au.size());
+				return false;
+			}
+			EXPECT_EQ_INT(decoder.Width(), TDmb::VIDEO_WIDTH);
+			EXPECT_EQ_INT(decoder.Height(), TDmb::VIDEO_HEIGHT);
+			for (int plane = 0; plane < 3; plane++) {
+				const uint8_t *src = plane == 0 ? pic->y : (plane == 1 ? pic->cb : pic->cr);
+				int w = plane == 0 ? TDmb::VIDEO_WIDTH : TDmb::VIDEO_WIDTH / 2;
+				int h = plane == 0 ? TDmb::VIDEO_HEIGHT : TDmb::VIDEO_HEIGHT / 2;
+				for (int y = 0; y < h; y++) {
+					if (memcmp(decoder.Plane(plane) + y * decoder.Stride(plane), src + y * w, w) != 0) {
+						printf("TDmb: pattern %d frame %d plane %d differs at row %d\n", pattern, frame, plane, y);
+						return false;
+					}
+				}
+			}
+		}
+
+		// The transport stream: whole packets, each starting with the sync byte.
+		TDmb::StreamGenerator stream(service, 0);
+		std::vector<uint8_t> ts;
+		for (int frame = 0; frame < TDmb::IDR_INTERVAL; frame++) {
+			stream.NextFrame(&ts);
+		}
+		EXPECT_EQ_INT(ts.size() % 188, 0);
+		int audioPackets = 0;
+		for (size_t i = 0; i < ts.size(); i += 188) {
+			EXPECT_EQ_INT(ts[i], 0x47);
+			if ((((ts[i + 1] & 0x1F) << 8) | ts[i + 2]) == 0x114) {
+				audioPackets++;
+			}
+		}
+		// One packet per audio frame: 1024 samples at 48 kHz, so 47 start within the first second.
+		EXPECT_EQ_INT(audioPackets, 47);
+	}
+	return true;
+}
+
 // The icon cache is loaded from disk while it's already in use, so entries and downloads may have arrived
 // first.
 static bool TestIconCacheLoad() {
@@ -5426,6 +5491,7 @@ TestItem availableTests[] = {
 	TEST_ITEM(SaveStatePeek),
 	TEST_ITEM(StereoResamplerExcessDrop),
 	TEST_ITEM(IconCacheLoad),
+	TEST_ITEM(TDmb),
 };
 
 int main(int argc, const char *argv[]) {

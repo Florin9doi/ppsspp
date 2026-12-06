@@ -556,7 +556,9 @@ add_library(Core STATIC
 	HLE/sceUsbAcc.cpp
 	HLE/sceUsbAcc.h
 	HLE/sceUsbCam.cpp
+	HLE/sceUsbDmb.cpp
 	HLE/sceUsbCam.h
+	HLE/sceUsbDmb.h
 	HLE/sceUsbGps.cpp
 	HLE/sceUsbGps.h
 	HLE/sceUsbMic.cpp
@@ -586,6 +588,8 @@ add_library(Core STATIC
 	HW/BufferQueue.h
 	HW/Camera.cpp
 	HW/Camera.h
+	HW/TDmb.cpp
+	HW/TDmb.h
 	HW/Display.cpp
 	HW/Display.h
 	HW/GpioMMIO.cpp
