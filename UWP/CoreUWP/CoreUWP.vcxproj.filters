@@ -167,6 +167,7 @@
     <ClCompile Include="..\..\Core\HLE\sceUsbAcc.cpp" />
     <ClCompile Include="..\..\Core\HLE\sceUsbCam.cpp" />
     <ClCompile Include="..\..\Core\HLE\sceUsbDmb.cpp" />
+    <ClCompile Include="..\..\Core\HLE\sceUsb1Seg.cpp" />
     <ClCompile Include="..\..\Core\HLE\sceUsbGps.cpp" />
     <ClCompile Include="..\..\Core\HLE\sceUsbMic.cpp" />
     <ClCompile Include="..\..\Core\HLE\sceUtility.cpp" />
@@ -176,6 +177,7 @@
     <ClCompile Include="..\..\Core\HW\BufferQueue.cpp" />
     <ClCompile Include="..\..\Core\HW\Camera.cpp" />
     <ClCompile Include="..\..\Core\HW\TDmb.cpp" />
+    <ClCompile Include="..\..\Core\HW\OneSeg.cpp" />
     <ClCompile Include="..\..\Core\HW\Display.cpp" />
     <ClCompile Include="..\..\Core\HW\GpioMMIO.cpp" />
     <ClCompile Include="..\..\Core\HW\MMIO.cpp" />
@@ -595,6 +597,7 @@
     <ClInclude Include="..\..\Core\HLE\sceUsbAcc.h" />
     <ClInclude Include="..\..\Core\HLE\sceUsbCam.h" />
     <ClInclude Include="..\..\Core\HLE\sceUsbDmb.h" />
+    <ClInclude Include="..\..\Core\HLE\sceUsb1Seg.h" />
     <ClInclude Include="..\..\Core\HLE\sceUsbGps.h" />
     <ClInclude Include="..\..\Core\HLE\sceUsbMic.h" />
     <ClInclude Include="..\..\Core\HLE\sceUtility.h" />
@@ -605,6 +608,7 @@
     <ClInclude Include="..\..\Core\HW\BufferQueue.h" />
     <ClInclude Include="..\..\Core\HW\Camera.h" />
     <ClInclude Include="..\..\Core\HW\TDmb.h" />
+    <ClInclude Include="..\..\Core\HW\OneSeg.h" />
     <ClInclude Include="..\..\Core\HW\Display.h" />
     <ClInclude Include="..\..\Core\HW\GpioMMIO.h" />
     <ClInclude Include="..\..\Core\HW\MMIO.h" />

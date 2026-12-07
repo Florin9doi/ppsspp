@@ -180,6 +180,7 @@ static const HLEModuleMeta g_moduleMeta[] = {
 	{"sceSfmt19937_Library", "sceSfmt19937", DisableHLEFlags::sceSfmt19937},
 	// sceHeap imports only Kernel_Library and ThreadManForUser.
 	{"sceHeap_Library", "sceHeap", DisableHLEFlags::sceHeap},
+	{"sceUSB1Seg_Driver", "sceUsb1Seg"},
 	// Guessing these names
 	{"sceJpeg", "sceJpeg"},
 	{"sceJpeg_library", "sceJpeg"},

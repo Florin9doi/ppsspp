@@ -4315,6 +4315,17 @@ u32 __KernelFindModuleByName(const char *name) {
 	return 0;
 }
 
+u32 __KernelFindModuleTextAddr(const char *name) {
+	u32 error;
+	for (SceUID moduleId : loadedModules) {
+		PSPModule *module = kernelObjects.Get<PSPModule>(moduleId, error);
+		if (module && !module->isFake && strcmp(name, module->nm.name) == 0) {
+			return module->nm.text_addr;
+		}
+	}
+	return 0;
+}
+
 u32 sceKernelFindModuleByName(const char *name)
 {
 	u32 error;

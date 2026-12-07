@@ -908,6 +908,7 @@ SOURCES_CXX += \
 	       $(COREDIR)/HLE/sceUsbAcc.cpp \
 	       $(COREDIR)/HLE/sceUsbCam.cpp \
 	       $(COREDIR)/HLE/sceUsbDmb.cpp \
+	       $(COREDIR)/HLE/sceUsb1Seg.cpp \
 	       $(COREDIR)/HLE/sceUtility.cpp \
 	       $(COREDIR)/HLE/sceVaudio.cpp \
 	       $(COREDIR)/HLE/sceVshBridge.cpp \
@@ -919,6 +920,7 @@ SOURCES_CXX += \
 	       $(COREDIR)/HW/BufferQueue.cpp \
 	       $(COREDIR)/HW/Camera.cpp \
 	       $(COREDIR)/HW/TDmb.cpp \
+	       $(COREDIR)/HW/OneSeg.cpp \
 	       $(COREDIR)/HW/Display.cpp \
 	       $(COREDIR)/HW/GpioMMIO.cpp \
 	       $(COREDIR)/HW/MMIO.cpp \

@@ -303,6 +303,8 @@ void sctrlHENPatchSyscall(u32 addr, u32 newAddr);
 
 // The module struct of a loaded module with that name, or 0. Not an HLE call.
 u32 __KernelFindModuleByName(const char *name);
+// The text address of a loaded module, or 0.
+u32 __KernelFindModuleTextAddr(const char *name);
 // If stubAddr is a stub sctrlHENFindFunction made for an HLE function, sends all its imports to
 // newAddr (now and later), as patching the function itself would. Not an HLE call.
 bool __KernelHijackHLEFunction(u32 stubAddr, u32 newAddr);

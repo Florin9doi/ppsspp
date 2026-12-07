@@ -96,6 +96,7 @@
 #include "sceUsbGps.h"
 #include "sceUsbCam.h"
 #include "sceUsbDmb.h"
+#include "sceUsb1Seg.h"
 #include "sceUsbMic.h"
 #include "scePspNpDrm_user.h"
 #include "sceVaudio.h"
@@ -178,6 +179,7 @@ void __KernelInit()
 	__UsbGpsInit();
 	__UsbCamInit();
 	__UsbDmbInit();
+	__Usb1SegInit();
 	__UsbMicInit();
 	__OpenPSIDInit();
 	__HttpInit();
@@ -218,6 +220,7 @@ void __KernelShutdown()
 	__OpenPSIDShutdown();
 	__UsbCamShutdown();
 	__UsbDmbShutdown();
+	__Usb1SegShutdown();
 	__UsbMicShutdown();
 	__UsbGpsShutdown();
 
@@ -347,6 +350,7 @@ void __KernelDoState(PointerWrap &p)
 		__NpDrmDoState(p);
 		__PopsBootDoState(p);
 		__UsbDmbDoState(p);
+		__Usb1SegDoState(p);
 
 		// IMPORTANT! Add new sections last!
 	}
