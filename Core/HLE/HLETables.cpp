@@ -78,6 +78,7 @@
 #include "sceUsbCam.h"
 #include "sceUsbDmb.h"
 #include "sceUsb1Seg.h"
+#include "sceMgVideo.h"
 #include "sceUsbGps.h"
 #include "sceUsbMic.h"
 #include "sceUtility.h"
@@ -471,6 +472,7 @@ void RegisterAllModules() {
 	Register_sceSuspendForKernel();
 	Register_sceUsbDmb();
 	Register_sceUsb1Seg();
+	Register_sceMgVideo_driver();
 
 	// Not ready to enable this due to apparent softlocks in Patapon 3.
 	// Register_sceNpMatching2();

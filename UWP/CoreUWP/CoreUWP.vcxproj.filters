@@ -168,6 +168,7 @@
     <ClCompile Include="..\..\Core\HLE\sceUsbCam.cpp" />
     <ClCompile Include="..\..\Core\HLE\sceUsbDmb.cpp" />
     <ClCompile Include="..\..\Core\HLE\sceUsb1Seg.cpp" />
+    <ClCompile Include="..\..\Core\HLE\sceMgVideo.cpp" />
     <ClCompile Include="..\..\Core\HLE\sceUsbGps.cpp" />
     <ClCompile Include="..\..\Core\HLE\sceUsbMic.cpp" />
     <ClCompile Include="..\..\Core\HLE\sceUtility.cpp" />
@@ -598,6 +599,7 @@
     <ClInclude Include="..\..\Core\HLE\sceUsbCam.h" />
     <ClInclude Include="..\..\Core\HLE\sceUsbDmb.h" />
     <ClInclude Include="..\..\Core\HLE\sceUsb1Seg.h" />
+    <ClInclude Include="..\..\Core\HLE\sceMgVideo.h" />
     <ClInclude Include="..\..\Core\HLE\sceUsbGps.h" />
     <ClInclude Include="..\..\Core\HLE\sceUsbMic.h" />
     <ClInclude Include="..\..\Core\HLE\sceUtility.h" />

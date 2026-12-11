@@ -558,9 +558,11 @@ add_library(Core STATIC
 	HLE/sceUsbCam.cpp
 	HLE/sceUsbDmb.cpp
 	HLE/sceUsb1Seg.cpp
+	HLE/sceMgVideo.cpp
 	HLE/sceUsbCam.h
 	HLE/sceUsbDmb.h
 	HLE/sceUsb1Seg.h
+	HLE/sceMgVideo.h
 	HLE/sceUsbGps.cpp
 	HLE/sceUsbGps.h
 	HLE/sceUsbMic.cpp

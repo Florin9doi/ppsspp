@@ -136,7 +136,7 @@ Bytes SilentAacFrame() {
 
 	const int length = 7 + (int)raw.size();
 	Bytes f = {
-		0xFF, 0xF1,  // syncword, MPEG-4, layer 0, no CRC
+		0xFF, 0xF9,  // syncword, MPEG-2 (the PSP skips MPEG-4 headers in a recording), layer 0, no CRC
 		(uint8_t)((1 << 6) | (6 << 2)),  // AAC LC, 24 kHz, channel configuration's top bit 0
 		(uint8_t)((2 << 6) | (length >> 11)),  // channel configuration 2 (stereo)
 		(uint8_t)(length >> 3),

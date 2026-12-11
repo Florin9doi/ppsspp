@@ -491,6 +491,7 @@
     <ClCompile Include="HLE\sceUsbCam.cpp" />
     <ClCompile Include="HLE\sceUsbDmb.cpp" />
     <ClCompile Include="HLE\sceUsb1Seg.cpp" />
+    <ClCompile Include="HLE\sceMgVideo.cpp" />
     <ClCompile Include="HLE\sceUsbMic.cpp" />
     <ClCompile Include="HLE\SocketManager.cpp" />
     <ClCompile Include="HW\Atrac3Standalone.cpp" />
@@ -880,6 +881,7 @@
     <ClInclude Include="HLE\sceUsbCam.h" />
     <ClInclude Include="HLE\sceUsbDmb.h" />
     <ClInclude Include="HLE\sceUsb1Seg.h" />
+    <ClInclude Include="HLE\sceMgVideo.h" />
     <ClInclude Include="HLE\sceUsbMic.h" />
     <ClInclude Include="HLE\SocketManager.h" />
     <ClInclude Include="HW\Atrac3Standalone.h" />

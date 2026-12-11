@@ -187,11 +187,36 @@ the app's demuxer doesn't expect on a table's PID.
 | PID | |
 |---|---|
 | 0x0181 | H.264 (stream_type 0x1B) in PES packets, with Annex B start codes: an access unit delimiter, then the SPS and PPS on an IDR picture. Baseline level 1.2, with the frame rate in the VUI. |
-| 0x0183 | AAC LC (stream_type 0x0F) in PES packets, with ADTS headers. PPSSPP sends silence: stereo, 24 kHz. |
+| 0x0183 | AAC LC (stream_type 0x0F) in PES packets, with MPEG-2 ADTS headers (`FF F8` or `FF F9`: the XMB's player skips MPEG-4 ones). PPSSPP sends silence: stereo, 24 kHz. |
 | 0x01FF | The PCR, on a PID of its own. |
 
 The PCR and PTS carry on from one Construct to the next, as a real broadcast's would: the app
 retunes to the same channel now and then, and the clock mustn't go back.
+
+## Recording
+
+The app encrypts its recordings with MagicGate, for which it calls `sceVshBridge`, which calls
+`sceMgVideo_driver` (`mgvideo.prx`) and through that the Memory Stick's authentication. PPSSPP
+emulates `sceMgVideo_driver` in `Core/HLE/sceMgVideo.cpp`: it accepts everything and doesn't encrypt
+anything. Recordings appear in the XMB's Video column.
+
+| File in `MPE_ROOT` | |
+|---|---|
+| `%08X.MSF` | The EKB (a MagicGate key block), with the magic `EKB2`. 0x4C to 0x4000 bytes. |
+| `100AET01/MLST1%02d%X.MSF` | The list of licences, with the magic `MLST`. 0x3EB0 bytes. |
+| `100AET01/TAQ%05d.MGL` | A recording's licence, with the magic `LICS`. 0x11 to 0x1240 bytes. |
+| `100AET01/TAQ%05d.ETS` | The recording itself. |
+| `100AET01/TAQ%05d.ETH` | Its thumbnail. |
+| `100AET01/TAQ%05d.TSQ` | Its list of sequences. |
+| `100AET01/TAQ%05d.TEP` | Its list of IDR pictures. |
+
+There are also `.MTD` and `.TPG` files for each recording. The EKB's version number is also in the
+list and the licences, and has to be the same in all of them.
+
+An `.ETS` file is made of blocks of 0x1800 bytes: a 0xA0-byte header, which looks like a null packet
+to a demuxer, and 0x1760 bytes of encrypted data. Inside are 192-byte packets, 4 zero bytes and a
+transport stream packet each. As PPSSPP doesn't encrypt, ffmpeg and players based on it can open the
+file as it is. A real PSP can't play it.
 
 ## The generated broadcast
 
