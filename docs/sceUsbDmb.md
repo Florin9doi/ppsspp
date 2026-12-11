@@ -2,8 +2,9 @@
 
 The PSP's Korean T-DMB tuner (a USB accessory) is driven by `flash0:/kd/usbdmb.prx`
 (`sceUSBDmb_Driver`, library `sceUsbDmb`). The one known user is the T-DMB app `NPHW00011`. PPSSPP
-emulates the tuner in `Core/HLE/sceUsbDmb.cpp`, and the "broadcast" it receives (two ensembles of
-two TV channels each, every channel showing a generated test pattern) comes from `Core/HW/TDmb.cpp`.
+emulates the tuner in `Core/HLE/sceUsbDmb.cpp`, and the "broadcast" it receives comes from
+`Core/HW/TDmb.cpp`: two ensembles of two TV channels each, every channel showing a generated test
+pattern, and one of four radio stations, each playing a tune.
 
 What follows comes from disassembling `usbdmb.prx` and the app with `--re-module`. Nothing here has
 been checked against the real tuner.
@@ -24,7 +25,7 @@ NIDs are those of the 6.60 driver. All return 0 or a negative error.
 
 | NID | Name | Arguments | What it does |
 |---|---|---|---|
-| `247DA6B0` | `sceUsbDmbConstruct` | `mode, freqKHz, subChId, type, dataCb, otherCb` | Tunes and starts delivering. Mode 1 is the transport stream of the sub-channel `subChId`; any other mode delivers the FIC. `dataCb` is notified once per filled buffer, with the number of filled buffers waiting as its argument. |
+| `247DA6B0` | `sceUsbDmbConstruct` | `mode, freqKHz, subChId, type, dataCb, otherCb` | Tunes and starts delivering. Mode 1 is the data of the sub-channel `subChId`; any other mode delivers the FIC. `type` is 1 for TV and 0 for radio. `dataCb` is notified once per filled buffer, with the number of filled buffers waiting as its argument. |
 | `48FC3564` | `sceUsbDmbDestruct` | | Stops delivery. |
 | `D40F38FC` | `sceUsbDmbPutPacketBuffer` | `list` | Queues a linked list of empty buffers. |
 | `9E658527` | `sceUsbDmbGetPacketBuffer` | `u32 *list` | Takes all filled buffers as one linked list, and returns how many there are. |
@@ -89,9 +90,9 @@ count is 12 in transmission mode I, so the FIBs come without their CRCs. After 2
 frequency. From the FIGs (ETSI EN 300 401) it takes:
 
 - 0/0: the ensemble.
-- 0/1: the sub-channels. PPSSPP sends long form, EEP 3-A, 408 CUs.
+- 0/1: the sub-channels. PPSSPP sends long form, EEP 3-A, 408 CUs for TV and 144 for radio.
 - 0/2: the services and their sub-channels. A TV service is a data component with DSCTy 24
-  (MPEG-2 TS).
+  (MPEG-2 TS). A radio service is an audio component (TMId 0) with ASCTy 0.
 - 1/0 and 1/1: the ensemble and service labels.
 
 The app then lists the services as channels, and remembers each channel's frequency and sub-channel.
@@ -148,6 +149,24 @@ The app logs those counters to stdout once a second, for example:
 `A` and `V` are the audio and video AUs decoded (and received, in brackets), and `L` is the signal
 level, 0 to 6.
 
+### Listening: the radio
+
+To play a radio station, the app constructs in mode 1 with type 0. The buffers then carry the
+sub-channel's bytes as they are: DAB audio frames (MPEG-1 Layer II) one after another, with no
+transport stream around them, and not aligned to the buffers.
+
+- The app looks for `FF FC` (MPEG-1, Layer II, with a CRC), and takes all the bytes from one to the
+  next as a frame. A frame can't be over 1440 bytes, and one that has `FF FC` in its data gets cut
+  in two. The app doesn't see an `FF FC` split between two buffers.
+- It decodes the frames with its own decoder (an old FFmpeg's) and plays them at 48 kHz, 1152 stereo
+  samples at a time.
+- It reads the programme associated data from the end of each frame: the F-PAD in the last two
+  bytes, then, backwards from the seventh last, the X-PAD. PPSSPP sends zeros, which mean none.
+
+The channel search asks for the Seoul area (6 frequencies) or the whole country (21). PPSSPP's
+ensembles are on ones that are in both. The app saves what it found in
+`PSP/APP/NPHW00011/DATAFILE/dmb.dat`, so it has to search again to see a station that's been added.
+
 ### Signal info
 
 `sceUsbDmbGetSignalInfo` fills 26 bytes. Multi-byte fields are big-endian.
@@ -163,15 +182,24 @@ When there's no data problem, the app turns RSSI and BER into the 0–6 signal l
 
 ## The generated broadcast
 
-| Frequency | Ensemble | Channel | Sub-channel | Pattern |
+| Frequency | Ensemble | Channel | Sub-channel | Pattern or tune |
 |---|---|---|---|---|
 | 181280 kHz (8A) | PPSSPP DMB A | PPSSPP TV 1 | 1 | Colour bars |
 | | | PPSSPP TV 2 | 2 | Grey ramp over a hue ramp |
 | 205280 kHz (12A) | PPSSPP DMB B | PPSSPP TV 3 | 1 | Checkerboard |
 | | | PPSSPP TV 4 | 2 | Rainbow |
+| 183008 kHz (8B) | PPSSPP DAB | PPSSPP Radio 1 | 1 | A scale |
+| | | PPSSPP Radio 2 | 2 | Ode to Joy |
+| | | PPSSPP Radio 3 | 3 | Twinkle, Twinkle, Little Star |
+| | | PPSSPP Radio 4 | 4 | Frère Jacques |
 
-Every pattern also shows the channel number, an MM:SS clock and a moving square. The video is
+Every TV pattern also shows the channel number, an MM:SS clock and a moving square. The video is
 320×240 at 15 fps, with an IDR picture every second. A small H.264 encoder (baseline, CAVLC) codes
 it. Macroblocks that intra prediction reproduces exactly cost a few bits, the rest are I_PCM, and P
 pictures skip whatever didn't change. The `TDmb` unit test decodes the output with FFmpeg and checks
 it pixel for pixel.
+
+The radio frames are 192 kbit/s, 576 bytes each. Layer II codes the sound in 32 subbands of 750 Hz, so
+a low note is a sine wave in the samples of the first one, and the encoder needs no filter bank. The
+notes stay within an octave or so above 196 Hz, where little of them leaks into the next subband.
+The samples use only the middle of their range, which keeps `FF FC` out of the data.

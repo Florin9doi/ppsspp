@@ -36,7 +36,7 @@
 #include "Core/MemMapHelpers.h"
 
 enum {
-	// What sceUsbDmbConstruct's mode selects: the transport stream of a sub-channel, or the FIC.
+	// What sceUsbDmbConstruct's mode selects: the data of a sub-channel, or the FIC.
 	DMB_MODE_STREAM = 1,
 
 	// The receive buffers the app queues: a link to the next, a flags word, two words the driver
@@ -76,7 +76,7 @@ static u32 frameCount = 0;
 static std::vector<u8> pending;
 // When the stream started, which its frame clock counts from.
 static u64 streamStartUs = 0;
-// Not saved: rebuilt from frameCount, starting again with an IDR picture.
+// TV only, and not saved: rebuilt from frameCount, starting again with an IDR picture.
 static std::unique_ptr<TDmb::StreamGenerator> stream;
 
 static int deliverEvent = -1;
@@ -86,7 +86,8 @@ static void ScheduleDelivery() {
 	CoreTiming::ScheduleEvent(usToCycles(intervalUs), deliverEvent, 0);
 }
 
-// Appends the next chunk of the broadcast to pending, or returns false if there's no signal.
+// Appends the next chunk of the broadcast to pending, or returns false if there's no signal or not
+// enough data yet to fill a buffer.
 static bool Receive() {
 	const TDmb::Ensemble *ensemble = TDmb::FindEnsemble(frequency);
 	if (!ensemble) {
@@ -105,11 +106,18 @@ static bool Receive() {
 	if (!service) {
 		return false;
 	}
+	const u64 elapsedUs = CoreTiming::GetGlobalTimeUs() - streamStartUs;
+	if (service->IsRadio()) {
+		// The audio frames that are due by now. There's nothing to fill the buffer up with.
+		while ((u64)frameCount * TDmb::RADIO_FRAME_US <= elapsedUs) {
+			TDmb::BuildRadioFrame(*service, frameCount++, &pending);
+		}
+		return pending.size() >= DMB_NODE_DATA_SIZE;
+	}
 	if (!stream) {
 		stream.reset(new TDmb::StreamGenerator(*service, frameCount));
 	}
 	// The frames that are due by now, then null packets to fill the buffer.
-	u64 elapsedUs = CoreTiming::GetGlobalTimeUs() - streamStartUs;
 	while ((u64)stream->Frame() * 1000000 / TDmb::VIDEO_FPS <= elapsedUs) {
 		stream->NextFrame(&pending);
 	}
@@ -250,7 +258,7 @@ static int CheckConnected() {
 }
 
 // Tunes to a frequency (kHz) and starts delivering into the queued buffers: the sub-channel's
-// transport stream in mode 1, otherwise the FIC. The driver notifies dataCb after each buffer.
+// data in mode 1 (a transport stream for TV, audio frames for radio), otherwise the FIC. The driver notifies dataCb after each buffer.
 static u32 sceUsbDmbConstruct(u32 constructMode, u32 freq, u32 arg2, u32 arg3, u32 dataCb, u32 otherCb) {
 	int error = CheckConnected();
 	if (error) {

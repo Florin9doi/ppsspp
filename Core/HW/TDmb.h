@@ -21,8 +21,9 @@
 #include <cstdint>
 #include <vector>
 
-// A synthetic T-DMB broadcast for the emulated DMB tuner: the FIC a scan reads, and per channel a
-// transport stream carrying a generated test pattern. See docs/sceUsbDmb.md.
+// A synthetic T-DMB broadcast for the emulated DMB tuner: the FIC a scan reads, per TV channel a
+// transport stream carrying a generated test pattern, and per radio station MPEG audio of a
+// generated tune. See docs/sceUsbDmb.md.
 namespace TDmb {
 
 struct Service {
@@ -32,6 +33,11 @@ struct Service {
 	// Which test pattern the channel shows, and the number drawn on it.
 	int pattern;
 	int number;
+	// Radio stations only: the tune it plays, over and over. One character per eighth note: a note
+	// (g is below C, the rest go from C to A), '-' to hold the last one, or '.' for silence.
+	const char *tune = nullptr;
+
+	bool IsRadio() const { return tune != nullptr; }
 };
 
 struct Ensemble {
@@ -131,5 +137,16 @@ private:
 	TsMuxer mux_;
 	Picture pic_{};
 };
+
+enum {
+	RADIO_BITRATE_KBPS = 192,
+	// 1152 samples at 48 kHz.
+	RADIO_FRAME_US = 24000,
+	RADIO_FRAME_BYTES = RADIO_BITRATE_KBPS * RADIO_FRAME_US / 8000,
+};
+
+// One frame of a radio station, appended to out: DAB audio (ETSI EN 300 401), which is MPEG-1 Layer
+// II at 48 kHz, with no programme associated data.
+void BuildRadioFrame(const Service &service, uint32_t frame, std::vector<uint8_t> *out);
 
 }  // namespace TDmb

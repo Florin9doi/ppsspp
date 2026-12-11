@@ -5270,6 +5270,28 @@ static bool TestTDmb() {
 		// One packet per audio frame: 1024 samples at 48 kHz, so 47 start within the first second.
 		EXPECT_EQ_INT(audioPackets, 47);
 	}
+
+	// Radio: the app takes every FF FC as the start of a frame, so there must be no others.
+	int radioStations = 0;
+	for (const TDmb::Ensemble &ensemble : TDmb::Ensembles()) {
+		for (int i = 0; i < ensemble.numServices; i++) {
+			const TDmb::Service &service = ensemble.services[i];
+			if (!service.IsRadio()) {
+				continue;
+			}
+			radioStations++;
+			std::vector<uint8_t> audio;
+			for (uint32_t frame = 0; frame < strlen(service.tune) * 8; frame++) {
+				TDmb::BuildRadioFrame(service, frame, &audio);
+			}
+			EXPECT_EQ_INT(audio.size() % TDmb::RADIO_FRAME_BYTES, 0);
+			for (size_t pos = 0; pos + 1 < audio.size(); pos++) {
+				const bool sync = audio[pos] == 0xFF && audio[pos + 1] == 0xFC;
+				EXPECT_EQ_INT(sync, pos % TDmb::RADIO_FRAME_BYTES == 0);
+			}
+		}
+	}
+	EXPECT_EQ_INT(radioStations, 4);
 	return true;
 }
 

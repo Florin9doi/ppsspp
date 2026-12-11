@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -37,10 +38,21 @@ static const Service servicesB[] = {
 	{ "PPSSPP TV 4", 0x1004, 2, 3, 4 },
 };
 
-// Korean band III blocks 8A and 12A, in kHz.
+static const Service servicesRadio[] = {
+	{ "PPSSPP Radio 1", 0x1011, 1, 0, 0, "C-D-E-F-G-A-G-F-E-D-" },  // A scale
+	// Ode to Joy
+	{ "PPSSPP Radio 2", 0x1012, 2, 0, 0, "E-E-F-G-G-F-E-D-C-C-D-E-E--DD---E-E-F-G-G-F-E-D-C-C-D-E-D--CC---" },
+	// Twinkle, Twinkle, Little Star
+	{ "PPSSPP Radio 3", 0x1013, 3, 0, 0, "C-C-G-G-A-A-G---F-F-E-E-D-D-C---G-G-F-F-E-E-D---G-G-F-F-E-E-D---C-C-G-G-A-A-G---F-F-E-E-D-D-C---" },
+	// Frere Jacques
+	{ "PPSSPP Radio 4", 0x1014, 4, 0, 0, "C-D-E-C-C-D-E-C-E-F-G---E-F-G---GAGFE-C-GAGFE-C-C-g-C---C-g-C---" },
+};
+
+// Korean band III blocks 8A, 8B and 12A, in kHz: all ones the app's shortest scan visits.
 static const std::vector<Ensemble> ensembles = {
 	{ 181280, 0x4001, "PPSSPP DMB A", servicesA, (int)(sizeof(servicesA) / sizeof(servicesA[0])) },
 	{ 205280, 0x4002, "PPSSPP DMB B", servicesB, (int)(sizeof(servicesB) / sizeof(servicesB[0])) },
+	{ 183008, 0x4003, "PPSSPP DAB", servicesRadio, (int)(sizeof(servicesRadio) / sizeof(servicesRadio[0])) },
 };
 
 const std::vector<Ensemble> &Ensembles() {
@@ -112,27 +124,30 @@ static std::vector<Bytes> BuildFigs(const Ensemble &ensemble, uint32_t frameCoun
 		(uint8_t)((cifCount / 250) & 0x1F), (uint8_t)(cifCount % 250),
 	}));
 
-	// 0/1 sub-channel organisation, long form: EEP 3-A, 408 CUs (544 kbit/s) each.
+	// 0/1 sub-channel organisation, long form: EEP 3-A, which takes 6 CUs per 8 kbit/s. TV channels
+	// get 408 CUs (544 kbit/s).
 	Bytes subch;
+	uint16_t start = 0;
 	for (int i = 0; i < ensemble.numServices; i++) {
 		const Service &s = ensemble.services[i];
-		uint16_t start = (uint16_t)(i * 408);
-		uint16_t size = 408;
+		uint16_t size = s.IsRadio() ? RADIO_BITRATE_KBPS / 8 * 6 : 408;
 		subch.push_back((uint8_t)((s.subChId << 2) | (start >> 8)));
 		subch.push_back((uint8_t)start);
 		subch.push_back((uint8_t)(0x80 | (0 << 4) | (2 << 2) | (size >> 8)));
 		subch.push_back((uint8_t)size);
+		start += size;
 	}
 	figs.push_back(Fig0(1, false, subch));
 
 	// 0/2 service organisation: one stream mode data component (TMId 1) per service, DSCTy 24
-	// (MPEG-2 transport stream), as T-DMB video services are signalled.
+	// (MPEG-2 transport stream), as T-DMB video services are signalled. Radio stations have an audio
+	// component (TMId 0) instead, ASCTy 0 (foreground sound).
 	for (int i = 0; i < ensemble.numServices; i++) {
 		const Service &s = ensemble.services[i];
 		figs.push_back(Fig0(2, false, {
 			(uint8_t)(s.sid >> 8), (uint8_t)s.sid,
 			0x01,
-			(uint8_t)((1 << 6) | 24),
+			(uint8_t)(s.IsRadio() ? 0 : ((1 << 6) | 24)),
 			(uint8_t)((s.subChId << 2) | 0x02),
 		}));
 	}
@@ -981,6 +996,120 @@ void StreamGenerator::NextFrame(std::vector<uint8_t> *out) {
 	}
 
 	frame_++;
+}
+
+// Radio.
+
+// The frequency of a note in Service::tune, or 0 for silence.
+static double NoteFrequency(char note) {
+	switch (note) {
+	case 'g': return 196.00;
+	case 'C': return 261.63;
+	case 'D': return 293.66;
+	case 'E': return 329.63;
+	case 'F': return 349.23;
+	case 'G': return 392.00;
+	case 'A': return 440.00;
+	default: return 0.0;
+	}
+}
+
+// The CRC of an MPEG audio frame, over a string of bits.
+static uint16_t MpegAudioCrc(const std::vector<bool> &bits) {
+	uint16_t crc = 0xFFFF;
+	for (bool bit : bits) {
+		bool top = (crc & 0x8000) != 0;
+		crc <<= 1;
+		if (top != bit) {
+			crc ^= 0x8005;
+		}
+	}
+	return crc;
+}
+
+// Layer II (ISO/IEC 11172-3) codes 32 subbands 750 Hz wide, each sampled at 1500 Hz, so that a low
+// note is just a sine wave in the samples of subband 0. No filter bank needed.
+void BuildRadioFrame(const Service &service, uint32_t frame, std::vector<uint8_t> *out) {
+	const int SAMPLES = 36;
+	const double SAMPLE_RATE = 1500.0;
+	const uint32_t FRAMES_PER_STEP = 8;
+	const double STEP_SECONDS = FRAMES_PER_STEP * RADIO_FRAME_US / 1000000.0;
+
+	// The note this frame is in, and how long it lasts.
+	const char *tune = service.tune;
+	const size_t length = strlen(tune);
+	const size_t step = (frame / FRAMES_PER_STEP) % length;
+	size_t first = step;
+	while (first > 0 && tune[first] == '-') {
+		first--;
+	}
+	size_t last = step + 1;
+	while (last < length && tune[last] == '-') {
+		last++;
+	}
+	const double freq = NoteFrequency(tune[first]);
+	const double noteSeconds = (last - first) * STEP_SECONDS;
+	const uint32_t frameInNote = (uint32_t)(step - first) * FRAMES_PER_STEP + frame % FRAMES_PER_STEP;
+
+	// 12-bit codes. With half of the range or less in use, their top bits are 01 or 10, so the data
+	// never contains FF FC, by which the app finds where frames start.
+	const int CODE_BITS = 12;
+	uint16_t codes[SAMPLES];
+	for (int i = 0; i < SAMPLES; i++) {
+		double t = (frameInNote * SAMPLES + i) / SAMPLE_RATE;
+		// Fade in and out to avoid clicks, and die away like a plucked string.
+		double envelope = std::min(std::min(t / 0.01, (noteSeconds - t) / 0.03), 1.0) * exp(-1.5 * t);
+		double x = freq > 0.0 ? 0.4 * envelope * sin(2.0 * 3.14159265358979 * freq * t) : 0.0;
+		// The quantizer of ISO/IEC 11172-3, then the top bit inverted.
+		const double half = 1 << (CODE_BITS - 1);
+		x = x * (2.0 * half - 1.0) / (2.0 * half) - 1.0 / (2.0 * half);
+		codes[i] = (uint16_t)((int)floor(x * half) + (int)half);
+	}
+
+	// What the CRC covers, beyond the header: the bit allocation and scale factor selection. Only
+	// subband 0 has any bits. The sizes are from table B.2a, the one for 48 kHz.
+	BitWriter bw;
+	std::vector<bool> crcBits;
+	auto put = [&](int n, uint32_t v, bool crc) {
+		for (int i = n - 1; i >= 0 && crc; i--) {
+			crcBits.push_back((v >> i) & 1);
+		}
+		bw.U(n, v);
+	};
+	const uint32_t header = 0xA404;  // 192 kbit/s, 48 kHz, stereo, original
+	for (int i = 15; i >= 0; i--) {
+		crcBits.push_back((header >> i) & 1);
+	}
+	for (int sb = 0; sb < 27; sb++) {
+		int bits = sb < 11 ? 4 : (sb < 23 ? 3 : 2);
+		for (int ch = 0; ch < 2; ch++) {
+			put(bits, sb == 0 ? CODE_BITS - 1 : 0, true);
+		}
+	}
+	for (int ch = 0; ch < 2; ch++) {
+		put(2, 2, true);  // one scale factor for the whole frame
+	}
+	for (int ch = 0; ch < 2; ch++) {
+		put(6, 3, false);  // which is 1.0
+	}
+	for (int i = 0; i < SAMPLES; i += 3) {
+		for (int ch = 0; ch < 2; ch++) {
+			for (int j = 0; j < 3; j++) {
+				put(CODE_BITS, codes[i + j], false);
+			}
+		}
+	}
+	bw.AlignZero();
+
+	// The rest is padding. The last bytes are where DAB has the scale factor CRCs and the programme
+	// associated data, of which zeros mean none.
+	Bytes data = { 0xFF, 0xFC };  // syncword, MPEG-1, Layer II, with a CRC
+	Put16(data, header);
+	Put16(data, MpegAudioCrc(crcBits));
+	Append(data, bw.Data());
+	_dbg_assert_(data.size() <= RADIO_FRAME_BYTES);
+	data.resize(RADIO_FRAME_BYTES, 0);
+	Append(*out, data);
 }
 
 }  // namespace TDmb
