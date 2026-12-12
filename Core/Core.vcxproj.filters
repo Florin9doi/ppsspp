@@ -706,6 +706,9 @@
     <ClCompile Include="HLE\sceUsb1Seg.cpp">
       <Filter>HLE\Libraries</Filter>
     </ClCompile>
+    <ClCompile Include="HLE\sceMgVideo.cpp">
+      <Filter>HLE\Libraries</Filter>
+    </ClCompile>
     <ClCompile Include="Replay.cpp">
       <Filter>Core</Filter>
     </ClCompile>
@@ -2080,6 +2083,9 @@
       <Filter>HLE\Libraries</Filter>
     </ClInclude>
     <ClInclude Include="HLE\sceUsb1Seg.h">
+      <Filter>HLE\Libraries</Filter>
+    </ClInclude>
+    <ClInclude Include="HLE\sceMgVideo.h">
       <Filter>HLE\Libraries</Filter>
     </ClInclude>
     <ClInclude Include="Replay.h">

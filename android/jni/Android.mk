@@ -872,6 +872,7 @@ EXEC_AND_LIB_FILES := \
   $(SRC)/Core/HLE/sceUsbCam.cpp \
   $(SRC)/Core/HLE/sceUsbDmb.cpp \
   $(SRC)/Core/HLE/sceUsb1Seg.cpp \
+  $(SRC)/Core/HLE/sceMgVideo.cpp \
   $(SRC)/Core/HLE/sceUsbGps.cpp \
   $(SRC)/Core/HLE/sceUsbMic.cpp \
   $(SRC)/Core/HLE/sceUtility.cpp \

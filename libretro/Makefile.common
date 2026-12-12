@@ -909,6 +909,7 @@ SOURCES_CXX += \
 	       $(COREDIR)/HLE/sceUsbCam.cpp \
 	       $(COREDIR)/HLE/sceUsbDmb.cpp \
 	       $(COREDIR)/HLE/sceUsb1Seg.cpp \
+	       $(COREDIR)/HLE/sceMgVideo.cpp \
 	       $(COREDIR)/HLE/sceUtility.cpp \
 	       $(COREDIR)/HLE/sceVaudio.cpp \
 	       $(COREDIR)/HLE/sceVshBridge.cpp \
