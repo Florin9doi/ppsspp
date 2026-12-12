@@ -27,6 +27,7 @@
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceUsb.h"
 #include "Core/HLE/sceUsbDmb.h"
+#include "Core/HLE/sceUsb1Seg.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/Reporting.h"
 
@@ -164,6 +165,9 @@ static int sceUsbStart(const char* driverName, u32 argsSize, u32 argsPtr) {
 	if (driverName && !strcmp(driverName, "USBDmbDriver")) {
 		__UsbDmbDriverStarted(true);
 	}
+	if (driverName && !strcmp(driverName, "USB1SegDriver")) {
+		__Usb1SegDriverStarted(true);
+	}
 	UsbUpdateState();
 	return hleLogInfo(Log::HLE, 0);
 }
@@ -172,6 +176,9 @@ static int sceUsbStop(const char* driverName, u32 argsSize, u32 argsPtr) {
 	usbStarted = false;
 	if (driverName && !strcmp(driverName, "USBDmbDriver")) {
 		__UsbDmbDriverStarted(false);
+	}
+	if (driverName && !strcmp(driverName, "USB1SegDriver")) {
+		__Usb1SegDriverStarted(false);
 	}
 	UsbUpdateState();
 	return hleLogInfo(Log::HLE, 0);

@@ -161,6 +161,8 @@
 
 #include "Core/HW/AvcDecoder.h"
 #include "Core/HLE/sceMpeg.h"
+#include "Core/HW/OneSeg.h"
+#include "Core/HW/SimpleAudioDec.h"
 #include "Core/HW/TDmb.h"
 #include "unittest/JitHarness.h"
 #include "unittest/TestVertexJit.h"
@@ -5295,6 +5297,112 @@ static bool TestTDmb() {
 	return true;
 }
 
+// Channel 4's data carousel, read the way the 1Seg app reads it: the DII's module, the module from
+// the DDBs, and startup.bml through the resource list at its start.
+// Channel 2's dual mono audio: two tones, the main one (left) an octave below the sub (right).
+static bool TestOneSegAudio() {
+#ifdef USE_FFMPEG
+	for (bool dualMono : { false, true }) {
+		std::vector<uint8_t> frame = OneSeg::AacFrame(37, 75, dualMono);
+		std::unique_ptr<AudioDecoder> decoder(CreateAudioDecoder(PSP_CODEC_AAC, 24000, 2, 0, nullptr, 0));
+		int16_t pcm[2048 * 2];
+		int samples = 0;
+		for (int i = 0; i < 3; i++) {
+			int consumed = 0;
+			EXPECT_TRUE(decoder->Decode(frame.data(), (int)frame.size(), &consumed, 2, pcm, &samples));
+			EXPECT_EQ_INT(consumed, (int)frame.size());
+		}
+		EXPECT_EQ_INT(samples, 1024);
+		// Peaks of about 4096, and twice as many zero crossings on the right.
+		int peak[2] = {};
+		int crossings[2] = {};
+		for (int ch = 0; ch < 2; ch++) {
+			for (int s = 0; s < samples; s++) {
+				peak[ch] = std::max(peak[ch], abs(pcm[s * 2 + ch]));
+				if (s > 0 && (pcm[s * 2 + ch] < 0) != (pcm[(s - 1) * 2 + ch] < 0)) {
+					crossings[ch]++;
+				}
+			}
+			EXPECT_TRUE(peak[ch] > 3500 && peak[ch] < 4700);
+		}
+		EXPECT_TRUE(crossings[0] >= 35 && crossings[0] <= 40);  // 439 Hz over 1024 samples at 24 kHz
+		EXPECT_TRUE(crossings[1] >= 73 && crossings[1] <= 78);  // 885 Hz
+	}
+#endif
+	return true;
+}
+
+static bool TestOneSegData() {
+	const OneSeg::ChannelInfo *info = OneSeg::FindChannel(30);
+	EXPECT_TRUE(info && info->dataBroadcast);
+	OneSeg::StreamGenerator stream(*info, 0, 0);
+	std::vector<uint8_t> ts;
+	stream.NextFrame(&ts);
+
+	// The sections on the carousel's PID. Each starts in a packet of its own, after a pointer field of 0.
+	std::vector<std::vector<uint8_t>> sections;
+	std::vector<uint8_t> pending;
+	for (size_t i = 0; i + 188 <= ts.size(); i += 188) {
+		const uint8_t *p = &ts[i];
+		if ((((p[1] & 0x1F) << 8) | p[2]) != 0x0187) {
+			continue;
+		}
+		if (p[1] & 0x40) {
+			EXPECT_EQ_INT(p[4], 0);
+			pending.assign(p + 5, p + 188);
+		} else {
+			pending.insert(pending.end(), p + 4, p + 188);
+		}
+		const size_t length = pending.size() >= 3 ? 3 + (((pending[1] & 0x0F) << 8) | pending[2]) : 0;
+		if (length && pending.size() >= length) {
+			pending.resize(length);
+			EXPECT_EQ_INT(TDmb::Crc32(pending.data(), pending.size()), 0);
+			sections.push_back(pending);
+			pending.clear();
+		}
+	}
+	EXPECT_TRUE(sections.size() >= 2);
+	EXPECT_EQ_INT(sections[0][0], 0x3B);
+
+	// The DII: after the section's and the message's headers, the download ID, 16 bytes up to and
+	// including the compatibilityDescriptor (which the app takes to be 4 bytes), and the modules.
+	const uint8_t *dii = &sections[0][8 + 12];
+	const uint8_t *modules = dii + 4 + 16;
+	EXPECT_EQ_INT((modules[0] << 8) | modules[1], 1);
+	EXPECT_EQ_INT((modules[2] << 8) | modules[3], 0);
+	const uint32_t moduleSize = (modules[4] << 24) | (modules[5] << 16) | (modules[6] << 8) | modules[7];
+
+	std::vector<uint8_t> module;
+	for (size_t s = 1; s < sections.size(); s++) {
+		const std::vector<uint8_t> &ddb = sections[s];
+		EXPECT_EQ_INT(ddb[0], 0x3C);
+		EXPECT_EQ_INT(ddb[6], s - 1);  // section_number: the block number
+		const size_t data = 8 + 12 + 6;
+		module.insert(module.end(), ddb.begin() + data, ddb.end() - 4);
+	}
+	EXPECT_EQ_INT(module.size(), moduleSize);
+
+	// The resource list is the first part. Its body follows a blank line.
+	const std::string text(module.begin(), module.end());
+	const size_t listHeader = text.find("application/X-arib-resourceList");
+	EXPECT_TRUE(listHeader != std::string::npos);
+	const size_t listStart = text.find("\r\n\r\n", listHeader) + 4;
+	const uint8_t *list = &module[listStart];
+	EXPECT_EQ_INT(list[0], 1);
+	const uint8_t *entry = list + 1;
+	const uint32_t offset = (entry[1] << 24) | (entry[2] << 16) | (entry[3] << 8) | entry[4];
+	const uint32_t headerLength = (entry[5] << 8) | entry[6];
+	const uint32_t size = (entry[7] << 24) | (entry[8] << 16) | (entry[9] << 8) | entry[10];
+	const std::string name((const char *)entry + 14, entry[13] & 0x7F);
+	EXPECT_EQ_STR(name, std::string("startup.bml"));
+	EXPECT_EQ_INT(entry[0], 13 + name.size());
+	const size_t body = offset + headerLength + 2;
+	EXPECT_TRUE(body + size <= module.size());
+	EXPECT_TRUE(text.compare(body, 5, "<?xml") == 0);
+	EXPECT_TRUE(text.compare(body + size - 8, 8, "</html>\n") == 0);
+	return true;
+}
+
 // The icon cache is loaded from disk while it's already in use, so entries and downloads may have arrived
 // first.
 static bool TestIconCacheLoad() {
@@ -5514,6 +5622,8 @@ TestItem availableTests[] = {
 	TEST_ITEM(StereoResamplerExcessDrop),
 	TEST_ITEM(IconCacheLoad),
 	TEST_ITEM(TDmb),
+	TEST_ITEM(OneSegData),
+	TEST_ITEM(OneSegAudio),
 };
 
 int main(int argc, const char *argv[]) {

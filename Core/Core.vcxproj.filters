@@ -703,6 +703,9 @@
     <ClCompile Include="HLE\sceUsbDmb.cpp">
       <Filter>HLE\Libraries</Filter>
     </ClCompile>
+    <ClCompile Include="HLE\sceUsb1Seg.cpp">
+      <Filter>HLE\Libraries</Filter>
+    </ClCompile>
     <ClCompile Include="Replay.cpp">
       <Filter>Core</Filter>
     </ClCompile>
@@ -773,6 +776,9 @@
       <Filter>HW</Filter>
     </ClCompile>
     <ClCompile Include="HW\TDmb.cpp">
+      <Filter>HW</Filter>
+    </ClCompile>
+    <ClCompile Include="HW\OneSeg.cpp">
       <Filter>HW</Filter>
     </ClCompile>
     <ClCompile Include="HLE\sceKernelHeap.cpp">
@@ -2073,6 +2079,9 @@
     <ClInclude Include="HLE\sceUsbDmb.h">
       <Filter>HLE\Libraries</Filter>
     </ClInclude>
+    <ClInclude Include="HLE\sceUsb1Seg.h">
+      <Filter>HLE\Libraries</Filter>
+    </ClInclude>
     <ClInclude Include="Replay.h">
       <Filter>Core</Filter>
     </ClInclude>
@@ -2149,6 +2158,9 @@
       <Filter>HW</Filter>
     </ClInclude>
     <ClInclude Include="HW\TDmb.h">
+      <Filter>HW</Filter>
+    </ClInclude>
+    <ClInclude Include="HW\OneSeg.h">
       <Filter>HW</Filter>
     </ClInclude>
     <ClInclude Include="HLE\sceKernelHeap.h">
