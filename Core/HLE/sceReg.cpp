@@ -107,6 +107,9 @@ struct KeyValue {
 	int (*readOverride)();
 };
 
+// The value of BIN keys that are all zero. Has to be as big as the biggest of them.
+static const char ZERO_BIN[128] = {};
+
 static int UmdAutoboot() {
 	// Forced on when a UMD Video disc picked from the game list boots the XMB.
 	return PSP_CoreParameter().umdAutoboot.value_or(g_Config.bVshUmdAutoboot) ? 1 : 0;
@@ -624,7 +627,7 @@ static const KeyValue tree_CONFIG_BROWSER[] = {
 static const KeyValue tree_CONFIG_BROWSER2[] = {
 	{ "tm_service", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "tm_ec_ttl", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "tm_ec_ttl_update_time", ValueType::BIN, "", 8 },  // (all zero)
+	{ "tm_ec_ttl_update_time", ValueType::BIN, ZERO_BIN, 8 },
 	{ "tm_service_sub_status", ValueType::INT, "", (int)0x0 },  // decimal: 0
 };
 
@@ -643,13 +646,13 @@ static const KeyValue tree_CONFIG_LFTV[] = {
 	{ "tv_channel", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "bitrate_home", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "bitrate_away", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "channel_setting_jp", ValueType::BIN, "", 24 },  // (all zero)
-	{ "channel_setting_us", ValueType::BIN, "", 68 },  // (all zero)
-	{ "channel_setting_us_catv", ValueType::BIN, "", 125 },  // (all zero)
+	{ "channel_setting_jp", ValueType::BIN, ZERO_BIN, 24 },
+	{ "channel_setting_us", ValueType::BIN, ZERO_BIN, 68 },
+	{ "channel_setting_us_catv", ValueType::BIN, ZERO_BIN, 125 },
 	{ "overwrite_netav_setting", ValueType::INT, "", (int)0x1 },  // decimal: 1
 	{ "screen_mode", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "remocon_setting_region", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "remocon_setting", ValueType::BIN, "", 96 },  // (all zero)
+	{ "remocon_setting", ValueType::BIN, ZERO_BIN, 96 },
 	{ "remocon_setting_revision", ValueType::STR, "0000.00", 8 },
 	{ "external_tuner_channel", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "ssid", ValueType::STR, "", 1 },
@@ -661,7 +664,7 @@ static const KeyValue tree_CONFIG_LFTV[] = {
 	{ "tuner_type_no", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "input_line_no", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "audio_channel", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "shared_remocon_setting", ValueType::BIN, "", 96 },  // (all zero)
+	{ "shared_remocon_setting", ValueType::BIN, ZERO_BIN, 96 },
 };
 
 // Dump of /CONFIG/RSS
@@ -698,9 +701,9 @@ static const KeyValue tree_CONFIG_PREMO[] = {
 	{ "guide_page", ValueType::INT, "", (int)0x1 },  // decimal: 1
 	{ "response", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "ps3_name", ValueType::STR, "", 1 },
-	{ "ps3_mac", ValueType::BIN, "", 6 },  // (all zero)
+	{ "ps3_mac", ValueType::BIN, ZERO_BIN, 6 },
 	{ "ps3_keytype", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "ps3_key", ValueType::BIN, "", 16 },  // (all zero)
+	{ "ps3_key", ValueType::BIN, ZERO_BIN, 16 },
 	{ "custom_video_bitrate1", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "custom_video_bitrate2", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "custom_video_buffer1", ValueType::INT, "", (int)0x0 },  // decimal: 0
@@ -708,7 +711,7 @@ static const KeyValue tree_CONFIG_PREMO[] = {
 	{ "setting_internet", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "button_assign", ValueType::INT, "", (int)0x0 },  // decimal: 0  NOTE: This is not the "real" button_assign, this is something else.
 	{ "flags", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "account_id", ValueType::BIN, "", 16 },  // (all zero)
+	{ "account_id", ValueType::BIN, ZERO_BIN, 16 },
 	{ "login_id", ValueType::STR, "", 1 },
 	{ "password", ValueType::STR, "", 1 },
 };
@@ -725,7 +728,7 @@ static const KeyValue tree_CONFIG_CAMERA[] = {
 	{ "shutter_sound_mode", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "file_folder", ValueType::INT, "", (int)0x65 },  // decimal: 101
 	{ "file_number", ValueType::INT, "", (int)0x1 },  // decimal: 1
-	{ "msid", ValueType::BIN, "", 16 },  // (all zero)
+	{ "msid", ValueType::BIN, ZERO_BIN, 16 },
 	{ "still_effect", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "medium_type", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "file_number_eflash", ValueType::INT, "", (int)0x1 },  // decimal: 1
@@ -744,7 +747,7 @@ static const KeyValue tree_CONFIG_DISPLAY[] = {
 // Dump of /CONFIG/NP
 static const KeyValue tree_CONFIG_NP[] = {
 	{ "env", ValueType::STR, "np", 3 },
-	{ "account_id", ValueType::BIN, "", 16 },  // (all zero)
+	{ "account_id", ValueType::BIN, ZERO_BIN, 16 },
 	{ "login_id", ValueType::STR, "", 1 },
 	{ "password", ValueType::STR, "", 1 },
 	{ "auto_sign_in_enable", ValueType::INT, "", (int)0x0 },  // decimal: 0
@@ -762,7 +765,7 @@ static const KeyValue tree_CONFIG_NP[] = {
 
 // Dump of /CONFIG/ONESEG
 static const KeyValue tree_CONFIG_ONESEG[] = {
-	{ "schedule_data_key", ValueType::BIN, "", 16 },  // (all zero)
+	{ "schedule_data_key", ValueType::BIN, ZERO_BIN, 16 },
 };
 
 // Dump of /CONFIG/SYSTEM/XMB/THEME
@@ -867,7 +870,7 @@ static const KeyValue tree_CONFIG_NETWORK_INFRASTRUCTURE_0[] = {
 	{ "cnf_name", ValueType::STR, "", 1 },
 	{ "ssid", ValueType::STR, "", 1 },
 	{ "auth_proto", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "wep_key", ValueType::BIN, "", 5 },  // (all zero)
+	{ "wep_key", ValueType::BIN, ZERO_BIN, 5 },
 	{ "how_to_set_ip", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "ip_address", ValueType::STR, "", 1 },
 	{ "netmask", ValueType::STR, "", 1 },
@@ -884,7 +887,7 @@ static const KeyValue tree_CONFIG_NETWORK_INFRASTRUCTURE_0[] = {
 	{ "auth_8021x_auth_name", ValueType::STR, "", 1 },
 	{ "auth_8021x_auth_key", ValueType::STR, "", 1 },
 	{ "wpa_key_type", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "wpa_key", ValueType::BIN, "", 64 },  // (all zero)
+	{ "wpa_key", ValueType::BIN, ZERO_BIN, 64 },
 	{ "browser_flag", ValueType::INT, "", (int)0x0 },  // decimal: 0
 	{ "wifisvc_config", ValueType::INT, "", (int)0x0 },  // decimal: 0
 };
@@ -931,56 +934,56 @@ static const KeyValue tree_CONFIG_INFOBOARD[] = {
 static const KeyValue tree_CONFIG_BT_DEVICE0[] = {
 	{ "audio_type", ValueType::INT, "", (int)0x1 },  // decimal: 1
 	{ "device_type", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "device_name", ValueType::BIN, "", 64 },  // (all zero)
+	{ "device_name", ValueType::BIN, ZERO_BIN, 64 },
 };
 
 // Dump of /CONFIG/BT/DEVICE1
 static const KeyValue tree_CONFIG_BT_DEVICE1[] = {
 	{ "audio_type", ValueType::INT, "", (int)0x1 },  // decimal: 1
 	{ "device_type", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "device_name", ValueType::BIN, "", 64 },  // (all zero)
+	{ "device_name", ValueType::BIN, ZERO_BIN, 64 },
 };
 
 // Dump of /CONFIG/BT/DEVICE2
 static const KeyValue tree_CONFIG_BT_DEVICE2[] = {
 	{ "audio_type", ValueType::INT, "", (int)0x1 },  // decimal: 1
 	{ "device_type", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "device_name", ValueType::BIN, "", 64 },  // (all zero)
+	{ "device_name", ValueType::BIN, ZERO_BIN, 64 },
 };
 
 // Dump of /CONFIG/BT/DEVICE3
 static const KeyValue tree_CONFIG_BT_DEVICE3[] = {
 	{ "audio_type", ValueType::INT, "", (int)0x1 },  // decimal: 1
 	{ "device_type", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "device_name", ValueType::BIN, "", 64 },  // (all zero)
+	{ "device_name", ValueType::BIN, ZERO_BIN, 64 },
 };
 
 // Dump of /CONFIG/BT/DEVICE4
 static const KeyValue tree_CONFIG_BT_DEVICE4[] = {
 	{ "audio_type", ValueType::INT, "", (int)0x1 },  // decimal: 1
 	{ "device_type", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "device_name", ValueType::BIN, "", 64 },  // (all zero)
+	{ "device_name", ValueType::BIN, ZERO_BIN, 64 },
 };
 
 // Dump of /CONFIG/BT/DEVICE5
 static const KeyValue tree_CONFIG_BT_DEVICE5[] = {
 	{ "audio_type", ValueType::INT, "", (int)0x1 },  // decimal: 1
 	{ "device_type", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "device_name", ValueType::BIN, "", 64 },  // (all zero)
+	{ "device_name", ValueType::BIN, ZERO_BIN, 64 },
 };
 
 // Dump of /CONFIG/BT/DEVICE6
 static const KeyValue tree_CONFIG_BT_DEVICE6[] = {
 	{ "audio_type", ValueType::INT, "", (int)0x1 },  // decimal: 1
 	{ "device_type", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "device_name", ValueType::BIN, "", 64 },  // (all zero)
+	{ "device_name", ValueType::BIN, ZERO_BIN, 64 },
 };
 
 // Dump of /CONFIG/BT/DEVICE7
 static const KeyValue tree_CONFIG_BT_DEVICE7[] = {
 	{ "audio_type", ValueType::INT, "", (int)0x1 },  // decimal: 1
 	{ "device_type", ValueType::INT, "", (int)0x0 },  // decimal: 0
-	{ "device_name", ValueType::BIN, "", 64 },  // (all zero)
+	{ "device_name", ValueType::BIN, ZERO_BIN, 64 },
 };
 
 // Dump of /CONFIG/BT
