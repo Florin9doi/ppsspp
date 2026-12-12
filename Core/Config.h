@@ -707,6 +707,7 @@ public:
 	std::string sQuickChat[5];
 
 	int iPSPModel;
+	int iXmbRegion;
 	int iFirmwareVersion;
 	bool bBypassOSKWithKeyboard;
 

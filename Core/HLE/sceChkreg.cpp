@@ -1,3 +1,4 @@
+#include "Core/Config.h"
 #include "Core/HLE/HLE.h"
 #include "Core/HLE/FunctionWrappers.h"
 #include "Core/HLE/sceChkreg.h"
@@ -21,7 +22,7 @@ int sceChkregGetPspModel() {
 }
 
 int sceChkregGetPsCode(u32 ptr) {
-	static const u8 values[8] = {1, 0, 5, 0, 1, 0, 1, 0};
+	const u8 values[8] = {1, 0, (u8)g_Config.iXmbRegion, 0, 1, 0, 1, 0};
 	if (Memory::IsValidRange(ptr, 8)) {
 		Memory::MemcpyUnchecked(ptr, values, 8);
 	}

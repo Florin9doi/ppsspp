@@ -1503,6 +1503,9 @@ static constexpr const char *gameLanguageNames[] = { "Auto", "Japanese", "Englis
 
 static constexpr const char *pSPModelNames[] = { "PSP-1000", "PSP-2000/3000" };
 
+static constexpr const char *xmbRegionNames[] = { "Japan", "United States", "Europe", "South Korea",
+	"United Kingdom", "Latin America", "Australia", "Hong Kong", "Taiwan", "Russia", "China" };
+
 static constexpr const char *paramDateFormatNames[] = { "YYYYMMDD", "MMDDYYYY", "DDMMYYYY" };
 
 static constexpr const char *paramTimeFormatNames[] = { "24HR", "12HR" };
@@ -1511,6 +1514,8 @@ static constexpr const char *paramTimeFormatNames[] = { "24HR", "12HR" };
 static constexpr ConfigSetting systemParamSettings[] = {
 	ConfigSetting("PSPModel", SETTING(g_Config, iPSPModel), PSP_MODEL_SLIM, CfgFlag::PER_GAME | CfgFlag::REPORT)
 		.Label(I18NCat::SYSTEM, "PSP Model").Choices(pSPModelNames),
+	ConfigSetting("XmbRegion", SETTING(g_Config, iXmbRegion), (int)XmbRegion::EUROPE, CfgFlag::DEFAULT)
+		.Label(I18NCat::SYSTEM, "XMB region").Choices(xmbRegionNames, (int)XmbRegion::JAPAN),
 	ConfigSetting("PSPFirmwareVersion", SETTING(g_Config, iFirmwareVersion), PSP_DEFAULT_FIRMWARE, CfgFlag::PER_GAME | CfgFlag::REPORT),
 	ConfigSetting("SceRegCategoryVersion", SETTING(g_Config, iSceRegCategoryVersion), 1, CfgFlag::DEFAULT),
 	ConfigSetting("NickName", SETTING(g_Config, sNickName), "PPSSPP", CfgFlag::PER_GAME),

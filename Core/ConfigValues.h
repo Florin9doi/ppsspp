@@ -183,6 +183,20 @@ enum class RestoreSettingsBits : int {
 };
 ENUM_CLASS_BITOPS(RestoreSettingsBits);
 
+enum class XmbRegion : int {
+	JAPAN = 3,
+	USA = 4,
+	EUROPE = 5,
+	KOREA = 6,
+	UK = 7,
+	LATIN_AMERICA = 8,
+	AUSTRALIA = 9,
+	HONG_KONG = 10,
+	TAIWAN = 11,
+	RUSSIA = 12,
+	CHINA = 13,
+};
+
 // Modules that are candidates for disabling HLE of, and just running the modules directly.
 enum class DisableHLEFlags : int {
 	sceFont = (1 << 0),

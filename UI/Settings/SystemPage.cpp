@@ -218,6 +218,7 @@ static void BuildPSPSettingsPage(SettingsPage *page) {
 	}).OnChange([host, modelShown](UI::EventParams &) {
 		OnPSPModelChanged(host, modelShown);
 	});
+	page->Setting(&g_Config.iXmbRegion);
 	page->Custom("Nickname", [host](UI::ViewGroup *parent) {
 		return AddNicknameChoice(host, parent);
 	});
