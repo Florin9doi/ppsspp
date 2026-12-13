@@ -180,7 +180,8 @@ struct CommandLineOptions {
 	int force_gl_version = -1;
 
 #ifndef _DEBUG
-	bool showLogWindow = false;
+	bool showLogWindow = true;
+	//bool showLogWindow = false;
 #else
 	bool showLogWindow = true;
 #endif
