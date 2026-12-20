@@ -1,4 +1,7 @@
+#include <algorithm>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
@@ -15,12 +18,38 @@
 #include "Core/Util/BlockAllocator.h"
 #include "Core/HLE/SystemCtrl.h"
 
-static const u32 KERNEL_HEAP_BLOCK_HEADER_SIZE = 8;
 static const bool g_fromBottom = false;
+
+// How sysmem.prx lays a heap out (the same in 3.52 and 6.61): the heap is a list of chunks, each a
+// partition block. A chunk spends 0x20 bytes on its own headers (a list link, a free list header
+// and an end marker), and every block in it 8 bytes on a header, after its size is rounded up to
+// 8 (and to at least 8). Blocks are 8-byte units, so grain 8.
+static const u32 KERNEL_HEAP_BLOCK_HEADER_SIZE = 8;
+static const u32 KERNEL_HEAP_CHUNK_HEADER_SIZE = 0x18;
+static const u32 KERNEL_HEAP_CHUNK_OVERHEAD = 0x20;
+static const u32 KERNEL_HEAP_GRAIN = 8;
+
+// Heap flag 1 makes the heap expandable: when no chunk has room, sysmem allocates another one from
+// the partition, as large as the heap was created, or large enough for the request if that's more.
+// Without it, the allocation fails.
+static const int KERNEL_HEAP_FLAG_EXPANDABLE = 1;
 
 // This object and the functions here are available for kernel code only, not game code.
 // This differs from code like sceKernelMutex, which is available for games.
 // This exists in PPSSPP mainly because certain game patches use these kernel modules.
+
+// A chunk an expandable heap added to itself.
+struct KernelHeapChunk {
+	u32 address = 0;
+	u32 size = 0;
+	BlockAllocator alloc{ (int)KERNEL_HEAP_GRAIN };
+
+	void DoState(PointerWrap &p) {
+		Do(p, address);
+		Do(p, size);
+		Do(p, alloc);
+	}
+};
 
 struct KernelHeap : public KernelObject {
 	int uid = 0;
@@ -29,7 +58,9 @@ struct KernelHeap : public KernelObject {
 	int flags = 0;
 	u32 address = 0;
 	std::string name;
-	BlockAllocator alloc;
+	// The first chunk, at address.
+	BlockAllocator alloc{ (int)KERNEL_HEAP_GRAIN };
+	std::vector<std::unique_ptr<KernelHeapChunk>> extraChunks;
 
 	static u32 GetMissingErrorCode() { return SCE_KERNEL_ERROR_UNKNOWN_UID; }
 	static int GetStaticIDType() { return PPSSPP_KERNEL_TMID_Heap; }
@@ -45,6 +76,38 @@ struct KernelHeap : public KernelObject {
 		Do(p, address);
 		Do(p, name);
 		Do(p, alloc);
+
+		// Older states have no section here, and no extra chunks.
+		auto s = p.Section("KernelHeap", 0, 1);
+		if (s < 1) {
+			return;
+		}
+		int count = (int)extraChunks.size();
+		Do(p, count);
+		if (p.mode == PointerWrap::MODE_READ) {
+			extraChunks.clear();
+			if (count < 0 || (size_t)count > p.Remaining()) {
+				p.SetError(PointerWrap::ERROR_FAILURE);
+				return;
+			}
+			for (int i = 0; i < count; i++) {
+				extraChunks.push_back(std::make_unique<KernelHeapChunk>());
+			}
+		}
+		for (auto &chunk : extraChunks) {
+			chunk->DoState(p);
+		}
+	}
+
+	// Gives every extra chunk back to the partition.
+	void FreeExtraChunks() {
+		for (auto &chunk : extraChunks) {
+			BlockAllocator *allocator = BlockAllocatorFromAddr(chunk->address);
+			if (allocator) {
+				allocator->Free(chunk->address);
+			}
+		}
+		extraChunks.clear();
 	}
 };
 
@@ -73,10 +136,12 @@ static int sceKernelCreateHeap(int partitionId, int size, int flags, const char 
 	if (!Name)
 		return hleLogWarning(Log::sceKernel, SCE_KERNEL_ERROR_ERROR, "invalid name");
 
-	u32 allocSize = (size + 3) & ~3;
+	// sysmem rounds the size up to 8, and a chunk spends 0x20 of it on headers.
+	const u32 heapSize = ((u32)size + 7) & ~7;
 
-	// flags really is ignored - the test sweeps -1, 0, 1, 2, 3, 4, 0x100 and 0x1000 and every
-	// one of them creates a heap.
+	// The test sweeps flags -1, 0, 1, 2, 3, 4, 0x100 and 0x1000 and every one of them creates a
+	// heap. Only bit 0 (KERNEL_HEAP_FLAG_EXPANDABLE) changes anything we model.
+	u32 allocSize = heapSize;
 	u32 addr = allocator->Alloc(allocSize, g_fromBottom, StringFromFormat("KernelHeap/%s", Name).c_str());
 	if (addr == (u32)-1) {
 		return hleLogError(Log::sceKernel, SCE_KERNEL_ERROR_NO_MEMORY, "failed to allocate %d bytes of memory", size);
@@ -88,11 +153,74 @@ static int sceKernelCreateHeap(int partitionId, int size, int flags, const char 
 	heap->partitionId = partitionId;
 	heap->flags = flags;
 	heap->name = Name;
-	heap->size = allocSize;
+	heap->size = heapSize;
 	heap->address = addr;
-	heap->alloc.Init(heap->address + 128, heap->size - 128, true);
+	// A heap too small for its headers (sysmem accepts one) has no room for any block.
+	const u32 usable = heapSize > KERNEL_HEAP_CHUNK_OVERHEAD ? heapSize - KERNEL_HEAP_CHUNK_OVERHEAD : 0;
+	heap->alloc.Init(heap->address + KERNEL_HEAP_CHUNK_HEADER_SIZE, usable, true);
 	heap->uid = uid;
 	return hleLogInfo(Log::sceKernel, uid);
+}
+
+// size is the caller's, align 0 means any. Returns 0 on failure.
+static u32 KernelHeapAlloc(KernelHeap *heap, u32 size, u32 align) {
+	// There's 8 bytes at the end of every block, reserved. Don't let that wrap (sysmem/kernel/heap).
+	if (size > 0xFFFFFF00) {
+		return 0;
+	}
+	if (align < KERNEL_HEAP_GRAIN) {
+		align = KERNEL_HEAP_GRAIN;
+	}
+	const u32 blockSize = ((std::max(size, KERNEL_HEAP_GRAIN) + KERNEL_HEAP_GRAIN - 1) & ~(KERNEL_HEAP_GRAIN - 1)) + KERNEL_HEAP_BLOCK_HEADER_SIZE;
+
+	u32 memSize = blockSize;
+	u32 addr = heap->alloc.AllocAligned(memSize, KERNEL_HEAP_GRAIN, align, true);
+	if (addr != (u32)-1) {
+		return addr;
+	}
+	for (auto &chunk : heap->extraChunks) {
+		memSize = blockSize;
+		addr = chunk->alloc.AllocAligned(memSize, KERNEL_HEAP_GRAIN, align, true);
+		if (addr != (u32)-1) {
+			return addr;
+		}
+	}
+
+	if ((heap->flags & KERNEL_HEAP_FLAG_EXPANDABLE) == 0) {
+		return 0;
+	}
+
+	// The new chunk is the heap's size, or as much as this block needs if that's more. sysmem
+	// sizes it to the alignment exactly; aligning ours costs at most align - 8 more.
+	BlockAllocator *partition = BlockAllocatorFromID(heap->partitionId);
+	if (!partition) {
+		return 0;
+	}
+	const u64 needed = (u64)blockSize + KERNEL_HEAP_CHUNK_OVERHEAD + (align - KERNEL_HEAP_GRAIN);
+	if (needed > 0xFFFFFFFF) {
+		return 0;
+	}
+	const u32 chunkSize = std::max(heap->size, (u32)needed);
+	u32 chunkAllocSize = chunkSize;
+	// Always from the bottom of the partition, whatever the first chunk did.
+	u32 chunkAddr = partition->Alloc(chunkAllocSize, false, StringFromFormat("KernelHeap/%s", heap->name.c_str()).c_str());
+	if (chunkAddr == (u32)-1) {
+		return 0;
+	}
+
+	auto chunk = std::make_unique<KernelHeapChunk>();
+	chunk->address = chunkAddr;
+	chunk->size = chunkSize;
+	chunk->alloc.Init(chunkAddr + KERNEL_HEAP_CHUNK_HEADER_SIZE, chunkSize - KERNEL_HEAP_CHUNK_OVERHEAD, true);
+	memSize = blockSize;
+	addr = chunk->alloc.AllocAligned(memSize, KERNEL_HEAP_GRAIN, align, true);
+	if (addr == (u32)-1) {
+		// Shouldn't happen, it was sized for this.
+		partition->Free(chunkAddr);
+		return 0;
+	}
+	heap->extraChunks.push_back(std::move(chunk));
+	return addr;
 }
 
 static int sceKernelAllocHeapMemory(int heapId, int size) {
@@ -103,13 +231,8 @@ static int sceKernelAllocHeapMemory(int heapId, int size) {
 		return hleLogError(Log::sceKernel, 0, "invalid heapId");
 	}
 
-	// There's 8 bytes at the end of every block, reserved. Don't let that wrap (sysmem/kernel/heap).
-	if ((u32)size > 0xFFFFFF00) {
-		return hleLogError(Log::sceKernel, 0, "invalid size %08x", size);
-	}
-	u32 memSize = KERNEL_HEAP_BLOCK_HEADER_SIZE + size;
-	u32 addr = heap->alloc.Alloc(memSize, true);
-	if (addr == (u32)-1) {
+	u32 addr = KernelHeapAlloc(heap, (u32)size, 0);
+	if (addr == 0) {
 		// This returns a pointer, so failure is a null pointer - not the allocator's -1.
 		return hleLogError(Log::sceKernel, 0, "failed to allocate %d bytes", size);
 	}
@@ -126,6 +249,7 @@ static int sceKernelDeleteHeap(int heapId) {
 	BlockAllocator *allocator = BlockAllocatorFromAddr(heap->address);
 	if (allocator)
 		allocator->Free(heap->address);
+	heap->FreeExtraChunks();
 	kernelObjects.Destroy<KernelHeap>(heap->uid);
 	return hleLogInfo(Log::sceKernel, 0);
 }
@@ -159,10 +283,25 @@ static int sceKernelFreeHeapMemory(int heapId, u32 block) {
 	if (block == 0) {
 		return hleLogInfo(Log::sceKernel, 0, "heapId,0: block");
 	}
-	if (!heap->alloc.FreeExact(block)) {
-		return hleLogError(Log::sceKernel, SCE_KERNEL_ERROR_INVALID_POINTER, "invalid pointer %08x", block);
+	if (heap->alloc.FreeExact(block)) {
+		return hleLogInfo(Log::sceKernel, 0, "heapId, block");
 	}
-	return hleLogInfo(Log::sceKernel, 0, "heapId, block");
+	for (size_t i = 0; i < heap->extraChunks.size(); i++) {
+		KernelHeapChunk *chunk = heap->extraChunks[i].get();
+		if (!chunk->alloc.FreeExact(block)) {
+			continue;
+		}
+		// Like sysmem, give an extra chunk back to the partition once it's empty. The first one stays.
+		if (chunk->alloc.GetTotalFreeBytes() == chunk->alloc.GetRangeSize()) {
+			BlockAllocator *allocator = BlockAllocatorFromAddr(chunk->address);
+			if (allocator) {
+				allocator->Free(chunk->address);
+			}
+			heap->extraChunks.erase(heap->extraChunks.begin() + i);
+		}
+		return hleLogInfo(Log::sceKernel, 0, "heapId, block");
+	}
+	return hleLogError(Log::sceKernel, SCE_KERNEL_ERROR_INVALID_POINTER, "invalid pointer %08x", block);
 }
 
 static int sceKernelAllocHeapMemoryWithOption(int heapId, u32 memSize, u32 paramsPtr) {
@@ -187,13 +326,8 @@ static int sceKernelAllocHeapMemoryWithOption(int heapId, u32 memSize, u32 param
 			return hleLogWarning(Log::sceKernel, 0, "invalid alignment %d", grain);
 		}
 	}
-	// There's 8 bytes at the end of every block, reserved.
-	if (memSize > 0xFFFFFF00) {
-		return hleLogError(Log::sceKernel, 0, "invalid size %08x", memSize);
-	}
-	memSize += 8;
-	u32 addr = heap->alloc.AllocAligned(memSize, grain, grain, true);
-	if (addr == (u32)-1) {
+	u32 addr = KernelHeapAlloc(heap, memSize, grain);
+	if (addr == 0) {
 		// This returns a pointer, so failure is a null pointer - not the allocator's -1.
 		return hleLogError(Log::sceKernel, 0, "failed to allocate %d bytes", memSize);
 	}

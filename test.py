@@ -430,6 +430,7 @@ tests_good = [
   "sysmem/partitions",
   "sysmem/kernel/partitions",
   "sysmem/kernel/heap",
+  "sysmem/kernel/heapgrow",
   "sysmem/volatile",
   "threads/alarm/alarm",
   "threads/alarm/cancel/cancel",
@@ -762,7 +763,6 @@ tests_next = [
   "intr/waits",
   "me/audiofifo",  # needs the Media Engine on, and Sony's ME firmware installed
   "me/vram",  # needs the Media Engine on, and Sony's ME firmware installed
-  "sysmem/kernel/heapgrow",
   "io/io/io",
   "io/iodrv/iodrv",
   "io/shortname/shortname",
