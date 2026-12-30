@@ -378,6 +378,10 @@ enum PSPErrorCode : u32 {
 
 	SCE_ERROR_USBMIC_INVALID_MAX_SAMPLES              = 0x80243806,
 	SCE_ERROR_USBMIC_INVALID_SAMPLERATE               = 0x8024380A,
+	SCE_ERROR_USB_ALREADY                             = 0x80243001,
+	SCE_ERROR_USB_INVALID_ARGUMENT                    = 0x80243002,
+	SCE_ERROR_USB_NOT_REGISTERED                      = 0x80243005,
+	SCE_ERROR_USB_BUSY                                = 0x80243006,
 	SCE_ERROR_USB_WAIT_TIMEOUT                        = 0x80243008,
 
 	SCE_ERROR_USBPSPCM_ALREADY_REGISTERED             = 0x80243401,
