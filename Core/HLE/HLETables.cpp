@@ -320,6 +320,11 @@ static const struct {
 	{ "SysMemForKernel",    { 0xF12A62F7, 0x52B54B93, 0xFEB5C72B, 0x950BCB31, 0x5136926D, 0,          0,          0,          0x9D9A5BA1 } },  // sceKernelGetBlockHeadAddr
 	{ "SysMemForKernel",    { 0xFDC97D28, 0xF2FEAFD5, 0xA4AC3934, 0,          0          } },
 	{ "SysMemForKernel",    { 0xEF29061C, 0,          0,          0,          0,          0,          0,          0xCD617A94 } },  // sceKernelGetGameInfo
+	{ "SysMemForKernel",    { 0x58148F07, 0xAF85EB1B, 0xC6A782DA, 0x4F47A4AD, 0x226457D6, 0xFD2A7114, 0x1C1FBFE7, 0x1C1FBFE7 } },  // sceKernelCreateHeap
+	{ "SysMemForKernel",    { 0x23D81675, 0x6D161EE2, 0x96BFE779, 0xFDF96599, 0xED52C3A2, 0x6986B4E3, 0x636C953B, 0x636C953B } },  // sceKernelAllocHeapMemory
+	{ "SysMemForKernel",    { 0xF2284ECC, 0x25C56981, 0x191C6F98, 0x36960E64, 0x8E2EA487, 0x3B2A4D7F, 0xEB7A74DB, 0xEB7A74DB } },  // sceKernelAllocHeapMemoryWithOption
+	{ "SysMemForKernel",    { 0x87C2AB85, 0xDB836ADB, 0xC2A8C491, 0xAB439400, 0x27CDFCC9, 0xB6082F0D, 0x7B749390, 0x7B749390 } },  // sceKernelFreeHeapMemory
+	{ "SysMemForKernel",    { 0xDD6512D0, 0xF9475C1A, 0x9BAA857E, 0x386D0EB3, 0x7A5B790E, 0x079C9E14, 0xC9805775, 0xC9805775 } },  // sceKernelDeleteHeap
 };
 
 u32 GetHLENidAlias(std::string_view moduleName, u32 nid) {
