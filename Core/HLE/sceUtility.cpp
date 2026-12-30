@@ -1062,6 +1062,11 @@ static int LoadModuleInternal(u32 module, bool av) {
 	if (info->notify) {
 		info->notify(1, address, allocSize);
 	}
+
+	if ((module & ~0xff) == 0x200) {
+		sceUtilityLoadUsbModule(module == 0x200 ? PSP_USB_MODULE_PSPCM : module - 0x1fe);
+	}
+
 	return 0;
 }
 
@@ -1835,14 +1840,30 @@ static u32 sceUtilityLoadUsbModule(u32 module) {
 	if (module < 1 || module > 5) {
 		return hleLogError(Log::sceUtility, 0, "invalid module id");
 	}
-	return hleLogWarning(Log::sceUtility, 0, "UNIMPL");
+
+	if (module == PSP_USB_MODULE_PSPCM) {
+		std::string error_string;
+		SceUID moduleId = KernelLoadModule("flash0:/kd/usbpspcm.prx", &error_string);
+		INFO_LOG(Log::sceUtility, "KernelLoadModule flash0:/kd/usbpspcm.prx : moduleId=%d", moduleId);
+		if (moduleId >= 0) {
+			int ret = sceKernelStartModule(moduleId, 0, 0, 0, 0);
+			INFO_LOG(Log::sceUtility, "sceKernelStartModule flash0:/kd/usbpspcm.prx = %d", ret);
+		}
+	}
+
+	return hleNoLog(0);
 }
 
 static u32 sceUtilityUnloadUsbModule(u32 module) {
 	if (module < 1 || module > 5) {
 		return hleLogError(Log::sceUtility, 0, "invalid module id");
 	}
-	return hleLogWarning(Log::sceUtility, 0, "UNIMPL");
+
+	if (module == PSP_USB_MODULE_PSPCM)
+		sceUtilityUnloadModule(0x200);
+	else
+		sceUtilityUnloadModule(0x1fe + module);
+	return hleNoLog(0);
 }
 
 static u32 VshHtmlViewerAcquireWorkspace(u32 stateAddr, u32 ownerAddr) {
